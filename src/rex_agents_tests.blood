@@ -31,36 +31,43 @@ test "redaction strips secrets, emails, links, and control chars" {
 
 test "config dispatch resolves shortcuts and rejects invalid effort or unknown models" {
     let cfg = default_config()
-    let sample_cfg = "{\"aliases\":{\"codex-pro\":{\"provider\":\"codex\",\"command\":\"codex -c check_for_update_on_startup=false\",\"default_model\":\"gpt-5.2-pro\"},\"agy-pro\":{\"provider\":\"agy\",\"command\":\"agy\",\"default_model\":\"gemini-pro-high\",\"quota_group\":\"AGY (Gemini)\"}},\"model_shortcuts\":{\"pro\":{\"provider\":\"codex\",\"model\":\"gpt-5.2-pro\"},\"mini\":{\"provider\":\"codex\",\"model\":\"gpt-5-mini\"},\"gem\":{\"provider\":\"agy\",\"model_prefix\":\"gemini-pro\",\"default_effort\":\"high\",\"efforts\":[\"low\",\"medium\",\"high\",\"xhigh\"],\"quota_group\":\"AGY (Gemini)\"}}}"
+    let sample_cfg = "{\"aliases\":{\"codex-default\":{\"provider\":\"codex\",\"command\":\"codex -c check_for_update_on_startup=false\",\"default_model\":\"gpt-6.3-astra\"},\"agy-default\":{\"provider\":\"agy\",\"command\":\"agy\",\"default_model\":\"gemini-4-neon-high\",\"quota_group\":\"AGY (Gemini)\"}},\"model_shortcuts\":{\"frontier\":{\"provider\":\"codex\",\"model\":\"gpt-6.3-astra\"},\"balanced\":{\"provider\":\"codex\",\"model\":\"gpt-6.2-sol\"},\"gemini-frontier\":{\"provider\":\"agy\",\"model_prefix\":\"gemini-4-neon\",\"default_effort\":\"high\",\"efforts\":[\"low\",\"medium\",\"high\",\"xhigh\"],\"quota_group\":\"AGY (Gemini)\"}}}"
     parse_config_json(sample_cfg, mut cfg)
 
-    let r_pro = resolve_dispatch(cfg, .None, .Some("pro"), .None, .Some("high"))
-    assert(r_pro is .Ok { .. })
-    if r_pro is .Ok { value } {
-        assert(value.alias == "codex-pro")
-        assert(value.model == .Some("gpt-5.2-pro"))
-        assert(value.launch_command == "codex -c check_for_update_on_startup=false -m gpt-5.2-pro -c model_reasoning_effort=high")
+    let r_frontier = resolve_dispatch(cfg, .None, .Some("frontier"), .None, .Some("high"))
+    assert(r_frontier is .Ok { .. })
+    if r_frontier is .Ok { value } {
+        assert(value.alias == "codex-default")
+        assert(value.model == .Some("gpt-6.3-astra"))
+        assert(value.launch_command == "codex -c check_for_update_on_startup=false -m gpt-6.3-astra -c model_reasoning_effort=high")
     }
 
-    let r_mini = resolve_dispatch(cfg, .None, .Some("mini"), .None, .Some("medium"))
-    assert(r_mini is .Ok { .. })
-    if r_mini is .Ok { value } {
-        assert(value.model == .Some("gpt-5-mini"))
-        assert(value.launch_command == "codex -c check_for_update_on_startup=false -m gpt-5-mini -c model_reasoning_effort=medium")
+    let r_balanced = resolve_dispatch(cfg, .None, .Some("balanced"), .None, .Some("medium"))
+    assert(r_balanced is .Ok { .. })
+    if r_balanced is .Ok { value } {
+        assert(value.model == .Some("gpt-6.2-sol"))
+        assert(value.launch_command == "codex -c check_for_update_on_startup=false -m gpt-6.2-sol -c model_reasoning_effort=medium")
     }
 
-    let r_gem = resolve_dispatch(cfg, .None, .Some("gem"), .None, .Some("xhigh"))
+    let r_gem = resolve_dispatch(cfg, .None, .Some("gemini-frontier"), .None, .Some("xhigh"))
     assert(r_gem is .Ok { .. })
     if r_gem is .Ok { value } {
-        assert(value.alias == "agy-pro")
-        assert(value.model == .Some("gemini-pro-xhigh"))
-        assert(value.launch_command == "agy --model gemini-pro-xhigh --effort xhigh")
+        assert(value.alias == "agy-default")
+        assert(value.model == .Some("gemini-4-neon-xhigh"))
+        assert(value.launch_command == "agy --model gemini-4-neon-xhigh --effort xhigh")
+    }
+
+    let r_claude = resolve_dispatch(cfg, .None, .Some("fable"), .None, .Some("high"))
+    assert(r_claude is .Ok { .. })
+    if r_claude is .Ok { value } {
+        assert(value.harness == "claude")
+        assert(value.model == .Some("fable"))
     }
 
     // Invalid effort for codex and conflicting slug vs effort must be rejected cleanly.
-    let bad_eff = resolve_dispatch(cfg, .None, .Some("pro"), .None, .Some("max"))
+    let bad_eff = resolve_dispatch(cfg, .None, .Some("frontier"), .None, .Some("max"))
     assert(bad_eff is .Err { .. })
-    let bad_conflict = resolve_dispatch(cfg, .None, .Some("gemini-pro-high"), .None, .Some("xhigh"))
+    let bad_conflict = resolve_dispatch(cfg, .None, .Some("gemini-4-neon-high"), .None, .Some("xhigh"))
     assert(bad_conflict is .Err { .. })
     let bad_unknown = resolve_dispatch(cfg, .None, .Some("nonexistent-model"), .None, .None)
     assert(bad_unknown is .Err { .. })
@@ -129,8 +136,8 @@ test "intent matcher ranks typo-tolerant matches above unrelated threads" {
 }
 
 test "last_flag_value picks overridden model when alias prepends default" {
-    let argv: Vec<str> = ["agy", "--model", "gemini-pro-high", "--model", "gemini-pro-xhigh"]
-    assert(last_flag_value(argv, ["--model", "-m"]) == .Some("gemini-pro-xhigh"))
+    let argv: Vec<str> = ["agy", "--model", "gemini-4-neon-high", "--model", "gemini-4-neon-xhigh"]
+    assert(last_flag_value(argv, ["--model", "-m"]) == .Some("gemini-4-neon-xhigh"))
 }
 
 test "proc discovery reads virtual files and matches agent under MemFs" {
@@ -142,7 +149,7 @@ test "proc discovery reads virtual files and matches agent under MemFs" {
         cmdline.push_byte(0u8)
         cmdline.push_str("-m")
         cmdline.push_byte(0u8)
-        cmdline.push_str("gpt-5.2-pro")
+        cmdline.push_str("gpt-6.3-astra")
         cmdline.push_byte(0u8)
         let ok2 = try { std.sys.Fs.write("/mem/proc/42/cmdline", std.bytes.Bytes.into_vec(move cmdline))?; true } catch { std.sys.IoError { .. } => false }
         assert(ok2)
@@ -150,7 +157,7 @@ test "proc discovery reads virtual files and matches agent under MemFs" {
         assert(found is .Some(_))
         if found is .Some(p) {
             assert(p.agent == "codex")
-            assert(last_flag_value(p.argv, ["--model", "-m"]) == .Some("gpt-5.2-pro"))
+            assert(last_flag_value(p.argv, ["--model", "-m"]) == .Some("gpt-6.3-astra"))
         }
     }
 }

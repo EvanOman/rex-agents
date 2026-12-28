@@ -4,6 +4,8 @@ A standalone CLI companion for [Rex](https://www.superlogical.com/rex) that make
 
 Written in [Blood](https://blood-lang.org) (`v0.0.25`) as a single ~1.4 MB `libc.so.6`-only native binary.
 
+I built `rex-agents` so my ChatGPT Dot could reliably find, steer, and hand off the persistent Rex coding-agent threads on my workstation while I talk to it from my phone.
+
 > **Not a new multiplexer or orchestrator.** `rex-agents` depends on the upstream `rex` CLI and never touches the Rex server or its socket directly. It is a thin, safety-gated control plane over Rex panes and local agent transcripts.
 
 ## Why this exists on top of upstream Rex
@@ -31,7 +33,7 @@ rex-agents send TARGET --prompt-file task.md --when-busy queue --key job-42 --js
 
 # Configurable routing, exact model/effort launch, and provenance handoff
 rex-agents route [--prefer PROVIDER_OR_MODEL] [--effort LEVEL] [--json]
-rex-agents launch --name "Audit" --prefer gpt-5.2-pro --effort high --cwd ./repo --dry-run
+rex-agents launch --name "Audit" --prefer gpt-6.3-astra --effort high --cwd ./repo --dry-run
 rex-agents handoff SOURCE --name "Audit Followup" --brief-file scope.md --stop-source --dry-run
 
 # Token burn attribution & portable tab recovery
@@ -54,9 +56,9 @@ rex-agents recover [--snapshot snapshot.json] [--revive] [--dry-run]
 
 ```text
 $ rex-agents status
-running   agy     emo101  dev/api-audit     gemini-pro-high?    00000065-...  ~/src/demo
-idle      codex   emo102  dev/billing-fix   gpt-5.2-pro?        00000066-...? ~/src/demo
-approval  claude  emo103  dev/deploy-check  claude-sonnet-4-6?  00000067-...  ~/src/demo  waiting for: permission
+running   agy     emo101  dev/api-audit     gemini-4-neon-high?  00000065-...  ~/src/demo
+idle      codex   emo102  dev/billing-fix   gpt-6.3-astra?       00000066-...? ~/src/demo
+approval  claude  emo103  dev/deploy-check  claude-sonnet-5-6?   00000067-...  ~/src/demo  waiting for: permission
 
 $ rex-agents send billing-fix "Run the unit tests and report failures." --dry-run
 dry_run: block:demo102 billing-fix

@@ -271,7 +271,7 @@ def world(tmp_path: Path, binary: Path) -> World:
 
 
 def test_status_discovery_verified_vs_inferred_and_last_flag_model(world: World) -> None:
-    world.add("agy-override", 101, harness="agy", state="working", argv=("--model", "gemini-pro-high", "--model", "gemini-pro-xhigh"))
+    world.add("agy-override", 101, harness="agy", state="working", argv=("--model", "gemini-4-neon-high", "--model", "gemini-4-neon-xhigh"))
     world.add("codex-worker", 102, harness="codex", state="idle")
     world.add("claude-stale", 103, harness="claude", state="idle", owner=9999)
 
@@ -279,7 +279,7 @@ def test_status_discovery_verified_vs_inferred_and_last_flag_model(world: World)
     by_win = {a["window"]["label"]: a for a in out["agents"]}
     assert by_win["agy-override"]["state"] == "running"
     assert by_win["agy-override"]["conversation_id"]["confidence"] == "verified"
-    assert by_win["agy-override"]["model"]["value"] == "gemini-pro-xhigh"
+    assert by_win["agy-override"]["model"]["value"] == "gemini-4-neon-xhigh"
     assert by_win["codex-worker"]["conversation_id"]["confidence"] == "inferred"
     assert by_win["claude-stale"]["state"] == "unknown"
     assert by_win["claude-stale"]["state_evidence"] == "stale_program_status"
@@ -317,15 +317,15 @@ def test_configurable_profiles_exact_model_dispatch_and_quota_routing(world: Wor
     world.set_config(
         {
             "aliases": {
-                "codex-pro": {"provider": "codex", "command": "codex -c check_for_update_on_startup=false", "default_model": "gpt-5.2-pro"},
-                "agy-pro": {"provider": "agy", "command": "agy", "default_model": "gemini-pro-high", "quota_group": "AGY (Gemini)"},
+                "codex-default": {"provider": "codex", "command": "codex -c check_for_update_on_startup=false", "default_model": "gpt-6.3-astra"},
+                "agy-default": {"provider": "agy", "command": "agy", "default_model": "gemini-4-neon-high", "quota_group": "AGY (Gemini)"},
             },
             "model_shortcuts": {
-                "pro": {"provider": "codex", "model": "gpt-5.2-pro"},
-                "mini": {"provider": "codex", "model": "gpt-5-mini"},
-                "gem": {
+                "frontier": {"provider": "codex", "model": "gpt-6.3-astra"},
+                "balanced": {"provider": "codex", "model": "gpt-6.2-sol"},
+                "gemini-frontier": {
                     "provider": "agy",
-                    "model_prefix": "gemini-pro",
+                    "model_prefix": "gemini-4-neon",
                     "default_effort": "high",
                     "efforts": ["low", "medium", "high", "xhigh"],
                     "quota_group": "AGY (Gemini)",
@@ -336,22 +336,22 @@ def test_configurable_profiles_exact_model_dispatch_and_quota_routing(world: Wor
 
     # Auto-route picks AGY (under pace) over Codex (over pace) and dispatches configured default model.
     auto = world.run("route")
-    assert auto["selected"]["alias"] == "agy-pro"
-    assert auto["selected"]["model"] == "gemini-pro-high"
-    assert auto["selected"]["launch_command"] == "agy --model gemini-pro-high"
+    assert auto["selected"]["alias"] == "agy-default"
+    assert auto["selected"]["model"] == "gemini-4-neon-high"
+    assert auto["selected"]["launch_command"] == "agy --model gemini-4-neon-high"
 
     # Explicit overrides dispatch exact CLI flags (zero silent substitution).
-    pro = world.run("route", "--prefer", "pro", "--effort", "high")
-    assert pro["selected"]["launch_command"] == "codex -c check_for_update_on_startup=false -m gpt-5.2-pro -c model_reasoning_effort=high"
+    frontier = world.run("route", "--prefer", "frontier", "--effort", "high")
+    assert frontier["selected"]["launch_command"] == "codex -c check_for_update_on_startup=false -m gpt-6.3-astra -c model_reasoning_effort=high"
 
-    mini = world.run("route", "--prefer", "mini", "--effort", "medium")
-    assert mini["selected"]["launch_command"] == "codex -c check_for_update_on_startup=false -m gpt-5-mini -c model_reasoning_effort=medium"
+    balanced = world.run("route", "--prefer", "balanced", "--effort", "medium")
+    assert balanced["selected"]["launch_command"] == "codex -c check_for_update_on_startup=false -m gpt-6.2-sol -c model_reasoning_effort=medium"
 
-    gem_xh = world.run("route", "--prefer", "gem", "--effort", "xhigh")
-    assert gem_xh["selected"]["launch_command"] == "agy --model gemini-pro-xhigh --effort xhigh"
+    gem_xh = world.run("route", "--prefer", "gemini-frontier", "--effort", "xhigh")
+    assert gem_xh["selected"]["launch_command"] == "agy --model gemini-4-neon-xhigh --effort xhigh"
 
     # Invalid effort rejected cleanly (exit 2).
-    assert world.run("route", "--prefer", "pro", "--effort", "max", code=2)["error"]["code"] == "usage"
+    assert world.run("route", "--prefer", "frontier", "--effort", "max", code=2)["error"]["code"] == "usage"
 
     # Exhausted quota NEVER blocks launch.
     payload = default_quota_payload()
@@ -359,13 +359,13 @@ def test_configurable_profiles_exact_model_dispatch_and_quota_routing(world: Wor
     world.set_quota(payload)
     world.add("existing", 101)
     dry_launch = world.run("launch", "--name", "Next", "--cwd", str(world.home), "--dry-run")
-    assert dry_launch["outcome"] == "dry_run" and dry_launch["alias"] == "codex-pro"
-    assert dry_launch["model_dispatch"]["dispatched_model"] == "gpt-5.2-pro"
+    assert dry_launch["outcome"] == "dry_run" and dry_launch["alias"] == "codex-default"
+    assert dry_launch["model_dispatch"]["dispatched_model"] == "gpt-6.3-astra"
 
 
 def test_handoff_acknowledges_and_stops_idle_source(world: World) -> None:
     world.add("src-agent", 101, state="idle")
-    world.process(900, harness="agy", conversation=OTHER, env="REX_BLOCK=block:new900\0", argv=("--model", "gemini-pro-high"))
+    world.process(900, harness="agy", conversation=OTHER, env="REX_BLOCK=block:new900\0", argv=("--model", "gemini-4-neon-high"))
     world.read()["launches"] = {"pid": 900, "harness": "agy", "shell": False}
     world.write()
 
@@ -375,7 +375,7 @@ def test_handoff_acknowledges_and_stops_idle_source(world: World) -> None:
         "--alias",
         "agy",
         "--model",
-        "gemini-pro-high",
+        "gemini-4-neon-high",
         "--name",
         "next-agent",
         "--brief-file",
@@ -398,7 +398,7 @@ def test_usage_attribution_and_single_1h_column(world: World) -> None:
     c1 = "11111111-1111-4111-8111-111111111111"
     c2 = "22222222-2222-4222-8222-222222222222"
     world.add("agy-heavy", 201, state="working", harness="agy", conversation=c1, session="alpha-peers", session_id="session:alpha")
-    world.say("agy", c1, {"type": "PLANNER_RESPONSE", "created_at": recent, "model": "gemini-pro-high", "input_tokens": 20000, "output_tokens": 8000, "cache_read_tokens": 100000})
+    world.say("agy", c1, {"type": "PLANNER_RESPONSE", "created_at": recent, "model": "gemini-4-neon-high", "input_tokens": 20000, "output_tokens": 8000, "cache_read_tokens": 100000})
     world.add("codex-heavy", 202, state="working", harness="codex", conversation=c2, session="alpha-peers", session_id="session:alpha")
     world.say(
         "codex",

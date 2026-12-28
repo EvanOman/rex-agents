@@ -36,7 +36,7 @@ def record(pane: dict, kind: str, text: str) -> None:
             "type": names[kind],
             "source": "USER_EXPLICIT",
             "content": body,
-            "model": pane.get("reply_model", "gemini-pro-high"),
+            "model": pane.get("reply_model", "gemini-4-neon-high"),
             "created_at": now,
         }
     elif pane["harness"] == "claude" and kind == "queued":

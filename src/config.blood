@@ -15,7 +15,7 @@ pub struct ModelShortcut {
     pub provider: str
     pub alias_override: Option<str>
     pub model: Option<str>          // exact model ID
-    pub model_prefix: Option<str>   // family prefix, e.g. "gemini-pro"
+    pub model_prefix: Option<str>   // family prefix, e.g. "gemini-4-neon"
     pub default_effort: str
     pub efforts: Vec<str>
     pub quota_group: str
@@ -482,7 +482,7 @@ pub fn resolve_dispatch(
         } else if (key.starts_with("gpt-") || key.starts_with("o3") || key.starts_with("o4") || key.starts_with("codex-")) && safe_model_id(key) {
             tok_harness = "codex"
             tok_model = .Some(key)
-        } else if (key == "opus" || key == "sonnet" || key == "haiku" || key.starts_with("claude-")) && safe_model_id(key) {
+        } else if (key == "opus" || key == "sonnet" || key == "haiku" || key == "fable" || key.starts_with("claude-")) && safe_model_id(key) {
             tok_harness = "claude"
             tok_source = if key.starts_with("claude-") { "explicit_model" } else { "explicit_family" }
             tok_model = .Some(key)
