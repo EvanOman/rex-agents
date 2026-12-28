@@ -1,0 +1,234 @@
+namespace rex_agents
+
+
+pub struct MatchDoc {
+    pub name_texts: Vec<str>
+    pub task_texts: Vec<str>
+    pub dir_texts: Vec<str>
+    pub prompt_texts: Vec<str>
+    pub reply_texts: Vec<str>
+}
+
+pub struct MatchScore {
+    pub score: f64
+    pub matched: Vec<str>
+    pub matched_in: Vec<str>
+}
+
+pub struct RankOutput {
+    pub scores: Vec<MatchScore>
+    pub unmatched: Vec<str>
+}
+
+pub fn words_of(text: str) -> Vec<str> {
+    let lower = ascii_lower(text)
+    let out: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    for i in 0u64..lower.len() {
+        let b = lower.byte(i)
+        let is_word = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+        if is_word {
+            cur.push_byte(b)
+        } else if !cur.is_empty() {
+            if bytes_to_str_opt(cur) is .Some(w) {
+                if !w.is_empty() { out.push(w) }
+            }
+            cur.clear()
+        }
+    }
+    if !cur.is_empty() {
+        if bytes_to_str_opt(cur) is .Some(w) {
+            if !w.is_empty() { out.push(w) }
+        }
+    }
+    out
+}
+
+/// Similarity between two normalized words: 1.0 exact, 0.9 prefix/plural, 0.8 stem, 0.7 1-edit typo, else 0.0.
+pub fn likeness(a_in: str, b_in: str) -> f64 {
+    if a_in == b_in { return 1.0 }
+    let a = if a_in.len() <= b_in.len() { a_in } else { b_in }
+    let b = if a_in.len() <= b_in.len() { b_in } else { a_in }
+    if a.len() < 4u64 {
+        return if a.len() == 3u64 && b.len() == 4u64 && b.starts_with(a) && b.ends_with("s") { 0.9 } else { 0.0 }
+    }
+    let shared: u64 = 0u64
+    while shared < a.len() && a.byte(shared) == b.byte(shared) {
+        shared += 1u64
+    }
+    if shared == a.len() {
+        return if b.len() - a.len() <= 4u64 { 0.9 } else { 0.6 }
+    }
+    if shared >= 5u64 && a.len() - shared <= 2u64 && b.len() - shared <= 4u64 {
+        return 0.8
+    }
+    if a.len() < 5u64 || b.len() - a.len() > 1u64 { return 0.0 }
+    let x = a[shared..a.len()]
+    let y = b[shared..b.len()]
+    if x.len() == y.len() {
+        if x.len() >= 1u64 && x[1u64..x.len()] == y[1u64..y.len()] { return 0.7 }
+        if x.len() >= 2u64 && x.byte(0u64) == y.byte(1u64) && x.byte(1u64) == y.byte(0u64) &&
+           x[2u64..x.len()] == y[2u64..y.len()] {
+            return 0.7
+        }
+        return 0.0
+    }
+    if y.len() >= 1u64 && x == y[1u64..y.len()] { 0.7 } else { 0.0 }
+}
+
+priv fn is_filler(w: str) -> bool {
+    let fillers: Vec<str> = [
+        "a", "about", "agent", "agents", "all", "am", "an", "and", "are", "as", "ask", "at", "be", "can", "chat",
+        "continue", "could", "did", "do", "does", "doing", "find", "for", "from", "get", "go", "had", "has", "have",
+        "how", "i", "in", "is", "it", "its", "let", "me", "my", "of", "on", "one", "or", "our", "please", "s",
+        "session", "t", "talk", "tell", "that", "the", "their", "there", "thing", "this", "thread", "threads", "to",
+        "up", "was", "we", "were", "what", "whats", "when", "where", "which", "who", "will", "with", "work",
+        "working", "would", "you", "your",
+    ]
+    fillers.contains(w)
+}
+
+priv fn count_words(texts: [str]) -> Map<str, u64> {
+    let counts: Map<str, u64> = Map.new()
+    for ti in 0u64..texts.len() {
+        let ws = words_of(texts[ti])
+        for wi in 0u64..ws.len() {
+            let w = ws[wi].clone()
+            let prev = counts.lookup(w) ?? 0u64
+            counts.insert(move w, prev + 1u64)
+        }
+    }
+    counts
+}
+
+priv fn field_strength(term: str, field_kind: str, counts: Map<str, u64>) -> f64 {
+    let is_pr = field_kind == "prompts"
+    let is_rep = field_kind == "replies"
+    let uses = 0.0
+    let keys = counts.keys_view()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let alike = likeness(term, k)
+        if alike <= 0.0 { continue }
+        if is_pr || is_rep {
+            let cnt = (counts.lookup(k) ?? 0u64).to_f64()
+            uses += alike * cnt
+        } else if alike > uses {
+            uses = alike
+        }
+    }
+    if is_pr { return 0.65 * uses / (uses + 2.0) }
+    if is_rep { return 0.30 * uses / (uses + 6.0) }
+    let weight = if field_kind == "directory" { 0.40 } else if field_kind == "name" { 0.95 } else { 0.90 }
+    uses * weight
+}
+
+/// Natural log approximation via IEEE-754 range reduction (accurate to ~1e-7, zero external deps).
+priv fn approx_ln(x_in: f64) -> f64 {
+    if x_in <= 0.0 { return 0.0 }
+    let x = x_in
+    let k: i64 = 0i64
+    while x >= 2.0 {
+        x *= 0.5
+        k += 1i64
+    }
+    while x < 0.5 {
+        x *= 2.0
+        k -= 1i64
+    }
+    let y = (x - 1.0) / (x + 1.0)
+    let y2 = y * y
+    let term = y
+    let sum = 0.0
+    for step in 0u64..8u64 {
+        let denom = (2u64 * step + 1u64).to_f64()
+        sum += term / denom
+        term *= y2
+    }
+    2.0 * sum + k.to_f64() * 0.6931471805599453
+}
+
+pub fn rank_docs(docs: [MatchDoc], request: str) -> RankOutput {
+    let raw_terms = words_of(request)
+    let terms: Vec<str> = []
+    for i in 0u64..raw_terms.len() {
+        if !terms.contains(raw_terms[i]) { terms.push(raw_terms[i].clone()) }
+    }
+    let has_non_filler = for i in 0u64..terms.len() {
+        if !is_filler(terms[i]) { break true }
+    } else { false }
+    if has_non_filler {
+        let filtered: Vec<str> = []
+        for i in 0u64..terms.len() {
+            if !is_filler(terms[i]) { filtered.push(terms[i].clone()) }
+        }
+        terms = move filtered
+    }
+
+    let n = docs.len()
+    let name_maps: Vec<Map<str, u64>> = []
+    let task_maps: Vec<Map<str, u64>> = []
+    let dir_maps: Vec<Map<str, u64>> = []
+    let prompt_maps: Vec<Map<str, u64>> = []
+    let reply_maps: Vec<Map<str, u64>> = []
+    let scores: Vec<MatchScore> = []
+    for i in 0u64..n {
+        name_maps.push(count_words(docs[i].name_texts))
+        task_maps.push(count_words(docs[i].task_texts))
+        dir_maps.push(count_words(docs[i].dir_texts))
+        prompt_maps.push(count_words(docs[i].prompt_texts))
+        reply_maps.push(count_words(docs[i].reply_texts))
+        scores.push(MatchScore { score: 0.0, matched: [], matched_in: [] })
+    }
+
+    let unmatched: Vec<str> = []
+    let total = 0.0
+    for ti in 0u64..terms.len() {
+        let term = terms[ti]
+        let strengths: Vec<f64> = []
+        let places: Vec<Vec<str>> = []
+        let holders = 0.0
+        for i in 0u64..n {
+            let missing = 1.0
+            let hit_fields: Vec<str> = []
+            let s_name = field_strength(term, "name", name_maps[i])
+            if s_name > 0.0 { missing *= 1.0 - s_name; hit_fields.push("name") }
+            let s_task = field_strength(term, "task", task_maps[i])
+            if s_task > 0.0 { missing *= 1.0 - s_task; hit_fields.push("task") }
+            let s_dir = field_strength(term, "directory", dir_maps[i])
+            if s_dir > 0.0 { missing *= 1.0 - s_dir; hit_fields.push("directory") }
+            let s_pr = field_strength(term, "prompts", prompt_maps[i])
+            if s_pr > 0.0 { missing *= 1.0 - s_pr; hit_fields.push("prompts") }
+            let s_rep = field_strength(term, "replies", reply_maps[i])
+            if s_rep > 0.0 { missing *= 1.0 - s_rep; hit_fields.push("replies") }
+            let st = 1.0 - missing
+            strengths.push(st)
+            places.push(move hit_fields)
+            holders += st
+        }
+        let rarity = approx_ln(1.0 + (n.to_f64() + 1.0) / (holders + 0.5))
+        if holders <= 0.0 {
+            unmatched.push(term.clone())
+            total += rarity * 0.25
+            continue
+        }
+        total += rarity
+        for i in 0u64..n {
+            if strengths[i] <= 0.0 { continue }
+            scores[i].score += rarity * strengths[i]
+            scores[i].matched.push(term.clone())
+            for pi in 0u64..places[i].len() {
+                if !scores[i].matched_in.contains(places[i][pi]) {
+                    scores[i].matched_in.push(places[i][pi].clone())
+                }
+            }
+        }
+    }
+
+    if total > 0.0 {
+        for i in 0u64..n {
+            scores[i].score = scores[i].score / total
+        }
+    }
+    RankOutput { scores: move scores, unmatched: move unmatched }
+}

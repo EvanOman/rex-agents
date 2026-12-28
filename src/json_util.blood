@@ -1,0 +1,311 @@
+namespace rex_agents
+
+/// Escape a string as a JSON string literal (including surrounding quotes).
+pub fn jstr(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2u64)
+    std.json.push_str(mut out, s)
+    out.to_str() catch { std.Malformed { .. } => "\"\"" }
+}
+
+pub fn jopt_str(v: Option<str>) -> str {
+    match v {
+        .Some(s) => jstr(s),
+        .None => "null",
+    }
+}
+
+pub fn jbool(b: bool) -> str {
+    if b { "true" } else { "false" }
+}
+
+pub fn jopt_i64(v: Option<i64>) -> str {
+    match v {
+        .Some(n) => "${n}",
+        .None => "null",
+    }
+}
+
+pub fn jopt_u64(v: Option<u64>) -> str {
+    match v {
+        .Some(n) => "${n}",
+        .None => "null",
+    }
+}
+
+pub fn fmt_f64_1(v: f64) -> str {
+    let scaled: i64 = (v * 10.0 + (if v >= 0.0 { 0.5 } else { -0.5 })).to_i64()
+    let neg = scaled < 0i64
+    let abs_s: i64 = if neg { -scaled } else { scaled }
+    let whole: i64 = abs_s / 10i64
+    let frac: i64 = abs_s % 10i64
+    if neg { "-${whole}.${frac}" } else { "${whole}.${frac}" }
+}
+
+pub fn fmt_f64_2(v: f64) -> str {
+    let scaled: i64 = (v * 100.0 + (if v >= 0.0 { 0.5 } else { -0.5 })).to_i64()
+    let neg = scaled < 0i64
+    let abs_s: i64 = if neg { -scaled } else { scaled }
+    let whole: i64 = abs_s / 100i64
+    let frac: i64 = abs_s % 100i64
+    let pad = if frac < 10i64 { "0${frac}" } else { "${frac}" }
+    if neg { "-${whole}.${pad}" } else { "${whole}.${pad}" }
+}
+
+pub fn jopt_f64_1(v: Option<f64>) -> str {
+    match v {
+        .Some(x) => fmt_f64_1(x),
+        .None => "null",
+    }
+}
+
+pub fn jopt_f64_2(v: Option<f64>) -> str {
+    match v {
+        .Some(x) => fmt_f64_2(x),
+        .None => "null",
+    }
+}
+
+pub fn jstr_array(items: [str]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    for i in 0u64..items.len() {
+        if i > 0u64 { out.push_byte(',') }
+        std.json.push_str(mut out, items[i])
+    }
+    out.push_byte(']')
+    out.to_str() catch { std.Malformed { .. } => "[]" }
+}
+
+pub fn jraw_array(items: [str]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    for i in 0u64..items.len() {
+        if i > 0u64 { out.push_byte(',') }
+        out.push_str(items[i])
+    }
+    out.push_byte(']')
+    out.to_str() catch { std.Malformed { .. } => "[]" }
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn is_hex_digit(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+pub fn is_uuid(s: str) -> bool {
+    if s.len() != 36u64 { return false }
+    for i in 0u64..36u64 {
+        let b = s.byte(i)
+        if i == 8u64 || i == 13u64 || i == 18u64 || i == 23u64 {
+            if b != '-' { return false }
+        } else if !is_hex_digit(b) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn is_hex_suffix(s: str) -> bool {
+    if s.len() < 6u64 { return false }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if !is_hex_digit(b) && b != '-' { return false }
+    }
+    true
+}
+
+pub fn hex_lower(bytes: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(bytes.len() * 2u64)
+    for i in 0u64..bytes.len() {
+        let b = bytes[i].to_u64()
+        out.push_byte(digits.byte(b >> 4u64))
+        out.push_byte(digits.byte(b & 15u64))
+    }
+    bytes_to_str_opt(out) ?? ""
+}
+
+pub fn bytes_to_str_opt(b: std.bytes.Bytes) -> Option<str> {
+    try { .Some(b.to_str()?) } catch { std.Malformed { .. } => .None }
+}
+
+pub fn slice_to_str_opt(s: [u8]) -> Option<str> {
+    try { .Some(std.text.from_utf8_slice(s)?) } catch { std.Malformed { .. } => .None }
+}
+
+pub fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+pub fn sha256_hex(text: str) -> str {
+    let h = std.crypto.Sha256.new()
+    h.update(std.bytes.of_str(text))
+    let digest = h.finish()
+    hex_lower(digest)
+}
+
+pub fn collapse_ws(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let in_ws = true
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        let ws = b == ' ' || b == '\t' || b == '\r' || b == '\n'
+        if ws {
+            if !in_ws {
+                out.push_byte(' ')
+                in_ws = true
+            }
+        } else {
+            out.push_byte(b)
+            in_ws = false
+        }
+    }
+    let res = bytes_to_str_opt(out) ?? ""
+    res.trim()
+}
+
+pub fn clip_chars(s: str, max_chars: u64) -> str {
+    let count: u64 = 0u64
+    let cut_byte: u64 = s.len()
+    let byte_pos: u64 = 0u64
+    while byte_pos < s.len() {
+        let dec = std.text.decode_char(s, byte_pos)
+        count += 1u64
+        if count == max_chars {
+            cut_byte = byte_pos
+        }
+        let step: u64 = if dec.len > 0u64 { dec.len } else { 1u64 }
+        byte_pos += step
+    }
+    if count <= max_chars { return s.clone() }
+    if max_chars <= 1u64 { return "…" }
+    let prefix = s[0u64..cut_byte].trim()
+    "${prefix}…"
+}
+
+pub fn basename(path: str) -> str {
+    let clean = path.trim()
+    while clean.len() > 1u64 && clean.ends_with("/") {
+        clean = clean[0u64..(clean.len() - 1u64)].clone()
+    }
+    let last_slash: Option<u64> = .None
+    for i in 0u64..clean.len() {
+        if clean.byte(i) == '/' { last_slash = .Some(i) }
+    }
+    match last_slash {
+        .Some(pos) => clean[(pos + 1u64)..clean.len()].clone(),
+        .None => clean,
+    }
+}
+
+pub fn short_id(id: str) -> str {
+    if id.len() <= 6u64 { return id.clone() }
+    id[(id.len() - 6u64)..id.len()].clone()
+}
+
+pub fn parse_rfc3339_secs(ts: str) -> i64 {
+    if ts.is_empty() { return 0i64 }
+    let parsed = try {
+        std.time.parse_rfc3339(ts)?
+    } catch {
+        std.Malformed { .. } => return 0i64,
+    }
+    parsed.ns / 1000000000i64
+}
+
+pub fn now_secs() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1000000000i64
+}
+
+pub fn now_rfc3339() -> str needs { std.sys.Clock } {
+    std.time.format_rfc3339(std.sys.Clock.wall())
+}
+
+pub fn fmt_duration_short(secs: i64) -> str {
+    if secs <= 0i64 { return "now" }
+    if secs < 60i64 { return "<1m" }
+    let mins = secs / 60i64
+    if mins < 60i64 { return "${mins}m" }
+    let hrs = mins / 60i64
+    let rem_m = mins % 60i64
+    if hrs < 24i64 {
+        return if rem_m > 0i64 { "${hrs}h ${rem_m}m" } else { "${hrs}h" }
+    }
+    let days = hrs / 24i64
+    let rem_h = hrs % 24i64
+    if rem_h > 0i64 { "${days}d ${rem_h}h" } else { "${days}d" }
+}
+
+pub fn fmt_age_one_unit(secs_opt: Option<i64>) -> str {
+    let .Some(s) = secs_opt else { return "-" }
+    if s < 60i64 { return "<1m" }
+    if s < 3600i64 { return "${s / 60i64}m" }
+    if s < 86400i64 { return "${s / 3600i64}h" }
+    "${s / 86400i64}d"
+}
+
+pub fn fmt_compact_tokens(n: i64) -> str {
+    if n >= 1000000i64 {
+        return "${fmt_f64_1(n.to_f64() / 1000000.0)}M"
+    }
+    if n >= 1000i64 {
+        return "${fmt_f64_1(n.to_f64() / 1000.0)}k"
+    }
+    "${n}"
+}
+
+pub fn fmt_signed_pp(pp: f64) -> str {
+    let rounded: i64 = (pp + (if pp >= 0.0 { 0.5 } else { -0.5 })).to_i64()
+    if rounded >= 0i64 { "+${rounded}pp" } else { "${rounded}pp" }
+}
+
+/// Safe `std.json.Cursor` helpers that never throw on missing/wrong-typed optional fields.
+pub fn cur_str(c: std.json.Cursor, key: str) -> Option<str> {
+    try { c.opt_str(key)? } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn cur_str_or(c: std.json.Cursor, key: str, fb: str) -> str {
+    cur_str(c, key) ?? fb
+}
+
+pub fn cur_i64(c: std.json.Cursor, key: str) -> Option<i64> {
+    try { c.opt_i64(key)? } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn cur_f64(c: std.json.Cursor, key: str) -> Option<f64> {
+    try { c.opt_f64(key)? } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn cur_bool(c: std.json.Cursor, key: str) -> bool {
+    try { c.bool_or(key, false)? } catch { std.json.Bad { .. } => false }
+}
+
+pub fn cur_field(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    try { c.opt_field(key)? } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn field_key(f: std.json.Field) -> str {
+    slice_to_str_opt(f.key_raw) ?? ""
+}
+
+pub fn opt_or(a: Option<str>, b: Option<str>) -> Option<str> {
+    match a {
+        .Some(v) => .Some(v.clone()),
+        .None => b.clone(),
+    }
+}

@@ -1,0 +1,395 @@
+namespace rex_agents
+
+
+/// Result of running an external command (`rex` or a pluggable quota provider).
+pub struct CmdOutput {
+    pub exit_code: i64
+    pub timed_out: bool
+    pub stdout: str
+    pub stderr: str
+}
+
+/// Effect service abstracting external command execution with optional stdin.
+/// Production provides `LiveExec`; unit tests provide deterministic in-memory layers.
+pub shareable service CmdExec {
+    fn run_cmd(program: str, args: [str], stdin_data: Option<str>, timeout_ms: u64) -> CmdOutput
+}
+
+pub layer LiveExec: CmdExec needs { std.sys.Process } {
+    fn run_cmd(program: str, args: [str], stdin_data: Option<str>, timeout_ms: u64) -> CmdOutput {
+        let cmd = std.sys.command(program.clone())
+        let arg_vec: Vec<str> = []
+        for i in 0u64..args.len() {
+            arg_vec.push(args[i].clone())
+        }
+        cmd.args = move arg_vec
+        cmd.timeout_ns = timeout_ms * 1000000u64
+
+        match stdin_data {
+            .None => {
+                let res = try {
+                    std.sys.Process.run_status(cmd)?
+                } catch {
+                    std.sys.IoError { kind, .. } => {
+                        let is_to = kind is .TimedOut
+                        return CmdOutput {
+                            exit_code: if is_to { 124i64 } else { 127i64 },
+                            timed_out: is_to,
+                            stdout: "",
+                            stderr: if is_to { "timed out" } else { "cannot execute ${program}" },
+                        }
+                    },
+                }
+                let code: i64 = match res.status {
+                    .Code { code } => code.to_i64(),
+                    .Signal { number } => 128i64 + number.to_i64(),
+                    .Unknown => 1i64,
+                }
+                CmdOutput {
+                    exit_code: code,
+                    timed_out: res.timed_out,
+                    stdout: res.stdout,
+                    stderr: res.stderr,
+                }
+            },
+            .Some(payload) => {
+                let child = try {
+                    std.sys.spawn_stdin(cmd)?
+                } catch {
+                    std.sys.IoError { .. } => {
+                        return CmdOutput {
+                            exit_code: 127i64,
+                            timed_out: false,
+                            stdout: "",
+                            stderr: "cannot spawn ${program}",
+                        }
+                    },
+                }
+                let wrote = try {
+                    child.write_all(std.bytes.of_str(payload))?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                if !wrote {
+                    std.sys.PipeChild.abort(move child)
+                    return CmdOutput {
+                        exit_code: 1i64,
+                        timed_out: false,
+                        stdout: "",
+                        stderr: "broken pipe writing stdin to ${program}",
+                    }
+                }
+                let out = try {
+                    std.sys.PipeChild.close(move child)?
+                } catch {
+                    std.sys.IoError { kind, .. } => {
+                        let is_to = kind is .TimedOut
+                        return CmdOutput {
+                            exit_code: if is_to { 124i64 } else { 1i64 },
+                            timed_out: is_to,
+                            stdout: "",
+                            stderr: if is_to { "timed out" } else { "failed waiting for ${program}" },
+                        }
+                    },
+                }
+                let code: i64 = match out.status {
+                    .Code { code } => code.to_i64(),
+                    .Signal { number } => 128i64 + number.to_i64(),
+                    .Unknown => 1i64,
+                }
+                CmdOutput {
+                    exit_code: code,
+                    timed_out: out.timed_out,
+                    stdout: out.stdout,
+                    stderr: out.stderr,
+                }
+            },
+        }
+    }
+}
+
+pub struct Pane {
+    pub session_id: str
+    pub session: str
+    pub window_id: str
+    pub window: str
+    pub block_id: str
+}
+
+pub struct Observation {
+    pub pane: Pane
+    pub process_json: str
+    pub records_json: str
+}
+
+pub struct RexError {
+    pub code: str
+    pub message: str
+    pub exit_code: u8
+}
+
+/// Single-RPC Lua survey: collects session layout, process info, and OSC 7501 program_status
+/// records for all candidate panes over one Rex connection. Read-only.
+pub fn survey_lua() -> str {
+    "local found, problem = rex.call(\"session.attach_all\", { event_scope = \"session\" })\nif problem then error(problem, 0) end\nlocal wanted, out = rex.args.blocks, {}\nfor _, session in ipairs(found.sessions or {}) do\n  local id, panes = session.session_id, {}\n  local view = rex.call(\"session.view\", { session_id = id })\n  for _, window in ipairs(view and view.windows or {}) do\n    for _, layer in ipairs(window.layers or {}) do\n      for _, block in ipairs(layer.blocks or {}) do\n        local pane = { session_id = id, block_id = block.block_id }\n        if not wanted or wanted[pane.block_id] then\n          pane.method = \"process\"\n          local process = rex.call(\"block.method\", pane)\n          pane.method = \"program_status\"\n          local status = process and rex.call(\"block.method\", pane)\n          if status then\n            panes[#panes + 1] = { window_id = window.window_id, window = window.label, block_id = pane.block_id, process = process, records = status.records }\n          end\n        end\n      end\n    end\n  end\n  out[#out + 1] = { session_id = id, label = session.label, panes = panes }\nend\nreturn { sessions = out }\n"
+}
+
+pub struct RexClient {
+    pub binary: str
+    pub server: Option<str>
+}
+
+pub fn rex_run(client: RexClient, args: [str], stdin_data: Option<str>) -> Result<str, RexError> needs { CmdExec } {
+    let full: Vec<str> = ["--autostart=false"]
+    if client.server is .Some(srv) {
+        full.push("-S")
+        full.push(srv.clone())
+    }
+    for i in 0u64..args.len() {
+        full.push(args[i].clone())
+    }
+    let sub = if args.is_empty() { "" } else { args[0] }
+    let out = CmdExec.run_cmd(client.binary, full, stdin_data, 20000u64)
+    if out.timed_out {
+        return .Err(RexError { code: "rex_failed", message: "rex ${sub}: timed out", exit_code: 1u8 })
+    }
+    if out.exit_code != 0i64 {
+        let first_line = out.stderr.trim().lines().get_cloned(0u64) ?? "no detail"
+        let msg = if first_line.is_empty() { "no detail" } else { first_line }
+        return .Err(RexError { code: "rex_failed", message: "rex ${sub}: ${msg}", exit_code: 1u8 })
+    }
+    .Ok(out.stdout)
+}
+
+pub fn rex_block_call(client: RexClient, pane: Pane, method: str) -> Result<str, RexError> needs { CmdExec } {
+    rex_run(client, ["block", "call", "-s", pane.session_id.clone(), "-b", pane.block_id.clone(), method.clone()], .None)
+}
+
+/// Return the tail of a VT capture (up to 256 KiB / 300 lines).
+pub fn rex_screen(client: RexClient, pane: Pane) -> Result<str, RexError> needs { CmdExec } {
+    let vt = rex_run(client, ["capture", "-s", pane.session_id.clone(), "-b", pane.block_id.clone(), "--format=vt", "--trim"], .None)?
+    let max_bytes: u64 = 262144u64
+    let start: u64 = if vt.len() > max_bytes { vt.floor_char_boundary(vt.len() - max_bytes) } else { 0u64 }
+    let tail = vt[start..vt.len()].clone()
+    let lines = tail.lines()
+    if lines.len() <= 300u64 { return .Ok(tail) }
+    let kept: Vec<str> = []
+    let from = lines.len() - 300u64
+    for i in from..lines.len() {
+        kept.push(lines[i].clone())
+    }
+    .Ok(std.text.join(kept, "\n"))
+}
+
+pub fn rex_paste(client: RexClient, pane: Pane, text: str) -> Result<(), RexError> needs { CmdExec } {
+    let payload = "{\"session_id\":${jstr(pane.session_id)},\"block_id\":${jstr(pane.block_id)},\"event\":{\"type\":\"paste\",\"payload\":{\"text\":${jstr(text)}}}}"
+    let _ = rex_run(client, ["api", "call", "-s", pane.session_id.clone(), "block.event", "-"], .Some(payload))?
+    .Ok(())
+}
+
+pub fn rex_key(client: RexClient, pane: Pane, name: str) -> Result<(), RexError> needs { CmdExec } {
+    let _ = rex_run(client, ["send-key", "-s", pane.session_id.clone(), "-b", pane.block_id.clone(), name.clone()], .None)?
+    .Ok(())
+}
+
+pub fn rex_send_text(client: RexClient, pane: Pane, text: str) -> Result<(), RexError> needs { CmdExec } {
+    let _ = rex_run(client, ["send", "-s", pane.session_id.clone(), "-b", pane.block_id.clone(), text.clone()], .None)?
+    .Ok(())
+}
+
+pub fn rex_close_block(client: RexClient, pane: Pane) -> Result<(), RexError> needs { CmdExec } {
+    let _ = rex_run(client, ["block", "close", pane.block_id.clone(), "-s", pane.session_id.clone()], .None)?
+    .Ok(())
+}
+
+pub fn rex_open_window(client: RexClient, session_id: str, name: str, cwd: str) -> Result<Pane, RexError> needs { CmdExec } {
+    let raw = rex_run(
+        client,
+        ["window", "new", "-s", session_id.clone(), "-c", cwd.clone(), "--focus=false", "--env", "DISABLE_AUTO_UPDATE=true", "--json", name.clone()],
+        .None,
+    )?
+    let root = std.json.Cursor.new(std.bytes.of_str(raw))
+    let win_id = cur_str_or(root, "window_id", "")
+    let first_block: Option<str> = match cur_field(root, "block_ids") {
+        .Some(bc) => {
+            let it = bc
+            let el = try { it.next_elem()? } catch { std.json.Bad { .. } => .None }
+            match el {
+                .Some(c) => try { .Some(c.as_str()?) } catch { std.json.Bad { .. } => .None },
+                .None => .None,
+            }
+        },
+        .None => .None,
+    }
+    let .Some(bid) = first_block else {
+        return .Err(RexError { code: "rex_failed", message: "rex window: no block was created", exit_code: 1u8 })
+    }
+    .Ok(Pane { session_id: session_id.clone(), session: "", window_id: win_id, window: name.clone(), block_id: bid })
+}
+
+pub struct SessionInfo {
+    pub id: str
+    pub label: str
+}
+
+pub fn rex_list_sessions(client: RexClient) -> Result<Vec<SessionInfo>, RexError> needs { CmdExec } {
+    let raw = rex_run(client, ["ls", "--json"], .None)?
+    let root = std.json.Cursor.new(std.bytes.of_str(raw))
+    let out: Vec<SessionInfo> = []
+    if cur_field(root, "sessions") is .Some(sc) {
+        let it = sc
+        loop {
+            let next = try { it.next_elem()? } catch { std.json.Bad { .. } => break }
+            let .Some(s) = next else { break }
+            out.push(SessionInfo {
+                id: cur_str_or(s, "session_id", ""),
+                label: cur_str_or(s, "label", ""),
+            })
+        }
+    }
+    .Ok(out)
+}
+
+pub fn match_sessions(sessions: [SessionInfo], query: Option<str>) -> Result<Vec<SessionInfo>, RexError> {
+    let .Some(q) = query else {
+        let all: Vec<SessionInfo> = []
+        for i in 0u64..sessions.len() {
+            all.push(SessionInfo { id: sessions[i].id.clone(), label: sessions[i].label.clone() })
+        }
+        return .Ok(all)
+    }
+    let hits: Vec<SessionInfo> = []
+    for i in 0u64..sessions.len() {
+        let s = sessions[i]
+        let ok = q == s.id || q == s.label || (q.len() >= 6u64 && s.id.ends_with(q))
+        if ok {
+            hits.push(SessionInfo { id: s.id.clone(), label: s.label.clone() })
+        }
+    }
+    if hits.len() != 1u64 {
+        let code = if hits.is_empty() { "session_not_found" } else { "ambiguous_session" }
+        return .Err(RexError { code, message: "${hits.len()} Rex sessions match '${q}'", exit_code: 3u8 })
+    }
+    .Ok(hits)
+}
+
+pub fn rex_panes(client: RexClient, session: Option<str>) -> Result<Vec<Pane>, RexError> needs { CmdExec } {
+    let all = rex_list_sessions(client)?
+    let matched = match_sessions(all, session)?
+    let out: Vec<Pane> = []
+    for i in 0u64..matched.len() {
+        let raw = rex_run(client, ["session", "inspect", matched[i].id.clone(), "--json"], .None)?
+        let root = std.json.Cursor.new(std.bytes.of_str(raw))
+        let sid = cur_str_or(root, "session_id", matched[i].id.clone())
+        let slabel = cur_str_or(root, "label", matched[i].label.clone())
+        if cur_field(root, "windows") is .Some(wc) {
+            let wit = wc
+            loop {
+                let wnext = try { wit.next_elem()? } catch { std.json.Bad { .. } => break }
+                let .Some(w) = wnext else { break }
+                let wid = cur_str_or(w, "window_id", "")
+                let wlabel = cur_str_or(w, "label", "")
+                if cur_field(w, "layers") is .Some(lc) {
+                    let lit = lc
+                    loop {
+                        let lnext = try { lit.next_elem()? } catch { std.json.Bad { .. } => break }
+                        let .Some(l) = lnext else { break }
+                        if cur_field(l, "blocks") is .Some(bc) {
+                            let bit = bc
+                            loop {
+                                let bnext = try { bit.next_elem()? } catch { std.json.Bad { .. } => break }
+                                let .Some(b) = bnext else { break }
+                                let bid = cur_str_or(b, "block_id", "")
+                                if !bid.is_empty() {
+                                    out.push(Pane {
+                                        session_id: sid.clone(),
+                                        session: slabel.clone(),
+                                        window_id: wid.clone(),
+                                        window: wlabel.clone(),
+                                        block_id: bid,
+                                    })
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .Ok(out)
+}
+
+priv fn raw_cursor_slice(c: std.json.Cursor) -> str {
+    let bytes = try { c.raw()? } catch { std.json.Bad { .. } => return "{}" }
+    std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => "{}" }
+}
+
+pub fn rex_survey(client: RexClient, session: Option<str>, blocks: Option<[str]>) -> Result<Vec<Observation>, RexError> needs { CmdExec } {
+    let args_json = match blocks {
+        .None => "{}",
+        .Some(bs) => {
+            let b = std.bytes.Bytes.new()
+            b.push_str("{\"blocks\":{")
+            for i in 0u64..bs.len() {
+                if i > 0u64 { b.push_byte(',') }
+                std.json.push_str(mut b, bs[i])
+                b.push_str(":true")
+            }
+            b.push_str("}}")
+            b.to_str() catch { std.Malformed { .. } => "{}" }
+        },
+    }
+    let raw = rex_run(client, ["do", "-e", survey_lua(), "--args", args_json, "--json"], .None)?
+    let root = std.json.Cursor.new(std.bytes.of_str(raw))
+    let sessions: Vec<SessionInfo> = []
+    let session_raws: Vec<str> = []
+    if cur_field(root, "sessions") is .Some(sc) {
+        let it = sc
+        loop {
+            let next = try { it.next_elem()? } catch { std.json.Bad { .. } => break }
+            let .Some(s) = next else { break }
+            sessions.push(SessionInfo {
+                id: cur_str_or(s, "session_id", ""),
+                label: cur_str_or(s, "label", ""),
+            })
+            session_raws.push(raw_cursor_slice(s))
+        }
+    }
+    let matched = match_sessions(sessions, session)?
+    let out: Vec<Observation> = []
+    for mi in 0u64..matched.len() {
+        let target_id = matched[mi].id
+        for si in 0u64..sessions.len() {
+            if sessions[si].id != target_id { continue }
+            let sc = std.json.Cursor.new(std.bytes.of_str(session_raws[si]))
+            if cur_field(sc, "panes") is .Some(pc) {
+                let pit = pc
+                loop {
+                    let pnext = try { pit.next_elem()? } catch { std.json.Bad { .. } => break }
+                    let .Some(p) = pnext else { break }
+                    let proc_str = match cur_field(p, "process") {
+                        .Some(c) => raw_cursor_slice(c),
+                        .None => "{}",
+                    }
+                    let rec_str = match cur_field(p, "records") {
+                        .Some(c) => raw_cursor_slice(c),
+                        .None => "[]",
+                    }
+                    out.push(Observation {
+                        pane: Pane {
+                            session_id: sessions[si].id.clone(),
+                            session: sessions[si].label.clone(),
+                            window_id: cur_str_or(p, "window_id", ""),
+                            window: cur_str_or(p, "window", ""),
+                            block_id: cur_str_or(p, "block_id", ""),
+                        },
+                        process_json: proc_str,
+                        records_json: rec_str,
+                    })
+                }
+            }
+        }
+    }
+    .Ok(out)
+}

@@ -1,0 +1,23 @@
+# Build artifacts
+/rex-agents
+/build/
+*.o
+*.a
+*.so
+*.wasm
+
+# Blood local cache / lock
+/.blood/
+/.blood-db/
+
+# Python test artifacts
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.venv/
+
+# OS / editor
+.DS_Store
+*.swp
+*~

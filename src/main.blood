@@ -1,0 +1,677 @@
+namespace rex_agents
+
+
+priv const SCHEMA: str = "rex-agents/v1"
+
+priv fn main_usage() -> str {
+    "usage: rex-agents COMMAND [ARGS]\n\nInspect, route, launch, recover, message, and hand off coding agents (agy, claude, codex) in Rex panes.\n\n  list                           list live agents with one line about each one's work\n  find WORDS...                  find the agent that a request is about\n  status [QUERY]                 show details of live agents\n  route                          choose a provider from normalized quota pacing, or honor override\n  launch --name NAME             open a new named agent pane with exact model dispatch + receipt\n  usage                          attribute recent token burn across live sessions and swarms\n  send TARGET [PROMPT]           send one prompt with safety checks and delivery proof\n  handoff SOURCE --name NAME     continue an agent's work in a new agent with provenance\n  snapshot [--out FILE]          save a portable snapshot of live agent panes for recovery\n  recover [--snapshot FILE]      find missing tabs vs a snapshot and optionally revive them\n\nRun \"rex-agents COMMAND --help\" for options and examples.\n\nGlobal options:\n  -s, --session SESSION  limit to one Rex session, by label or ID\n  -S, --server SERVER    Rex server to use (default: the local server)\n  --config FILE          provider/alias/quota config JSON (default: ~/.config/rex-agents/config.json)\n  --json                 print one line of JSON on stdout, including for errors\n\nExit status:\n  0  done, or a successful dry run\n  1  Rex or host system failed\n  2  bad command line\n  3  refused; error.code says why and error.hint says what to do next\n  4  something was sent, but the result is not confirmed\n"
+}
+
+priv fn command_usage(cmd: str) -> str {
+    if cmd == "list" {
+        return "usage: rex-agents list [--state STATE] [--harness HARNESS] [-s SESSION] [--json]\n\nList live agents, most recently active first. Read-only; never prints raw transcripts.\n"
+    }
+    if cmd == "find" {
+        return "usage: rex-agents find WORDS... [--state STATE] [--harness HARNESS] [-s SESSION] [--json]\n\nRank live agents against a plain-words description across window names, titles, directories, prompts, and replies.\n"
+    }
+    if cmd == "status" {
+        return "usage: rex-agents status [QUERY] [--state STATE] [--harness HARNESS] [-s SESSION] [--json]\n\nShow live agent state, verified vs inferred conversation ID, model, and working directory.\n"
+    }
+    if cmd == "route" {
+        return "usage: rex-agents route [--prefer REQUEST] [--model MODEL] [--effort LEVEL] [--all-groups] [--live] [--quota-bin CMD] [--json]\n\nChoose between configured auto-route candidates using reset-horizon-normalized quota pacing, or honor an explicit provider/model/effort override with exact launch command construction.\n"
+    }
+    if cmd == "launch" {
+        return "usage: rex-agents launch --name NAME [--alias ALIAS] [--prefer REQUEST] [--model MODEL] [--effort LEVEL] [--cwd DIR] [--to-session SESSION] [--prompt TEXT | --prompt-file FILE] [--ready-timeout SECONDS] [--verify-timeout SECONDS] [--live] [--dry-run] [-s SESSION] [--json]\n\nOpen a new named Rex window, dispatch exact model/effort flags, optionally deliver and verify an initial prompt, and return model_dispatch + quota receipt.\n"
+    }
+    if cmd == "usage" {
+        return "usage: rex-agents usage [--window 1h|5h|24h|7d|all] [--harness HARNESS] [--top N] [--live] [--quota-bin CMD] [-s SESSION] [--json]\n\nAttribute measured local transcript token counts across live sessions and swarms, with advisory-only pare-back candidates.\n"
+    }
+    if cmd == "send" {
+        return "usage: rex-agents send TARGET [PROMPT | --prompt-file FILE] [--when-busy queue|steer|refuse] [--key KEY] [--resend] [--verify-timeout SECONDS] [--dry-run] [-s SESSION] [--json]\n\nSend one prompt with 6-step safety checks (status, bracketed paste, VT dim-suggestion-aware composer check, per-pane lock, pre-paste idempotency record, and transcript/screen proof).\n"
+    }
+    if cmd == "handoff" {
+        return "usage: rex-agents handoff SOURCE [--alias ALIAS] [--prefer REQUEST] [--model MODEL] [--effort LEVEL] --name NAME --brief-file FILE [--source-conversation ID] [--stop-source] [--to-session SESSION] [--cwd DIR] [--ready-timeout SECONDS] [--ack-timeout SECONDS] [--live] [--dry-run] [-s SESSION] [--json]\n\nStart a new agent with verified source provenance brief, confirm HANDOFF-ACK, and optionally close an idle source pane.\n"
+    }
+    if cmd == "snapshot" {
+        return "usage: rex-agents snapshot [--out FILE] [-s SESSION] [--json]\n\nSave live agent panes (session, window, harness, conversation ID, model, cwd, portable resume command) to JSON.\n"
+    }
+    if cmd == "recover" {
+        return "usage: rex-agents recover [--snapshot FILE] [--revive] [--dry-run] [-s SESSION] [--json]\n\nCompare a saved snapshot against live Rex panes to find lost tabs and optionally revive them.\n"
+    }
+    main_usage()
+}
+
+priv fn hint_for(code: str) -> Option<str> {
+    if code == "ambiguous" { return .Some("choose by task, or run find again with more specific words") }
+    if code == "ambiguous_session" { return .Some("pass a full session ID") }
+    if code == "ambiguous_target" { return .Some("use the block_id of one candidate") }
+    if code == "awaiting_user" { return .Some("notify the user about the prompt; do not answer it automatically") }
+    if code == "bad_record" { return .Some("inspect the state file before deleting it, because delivery records guard against duplicate sends") }
+    if code == "busy" { return .Some("try again when the agent is idle, or use --when-busy queue") }
+    if code == "conversation_mismatch" { return .Some("drop --source-conversation, or pick the pane running that conversation") }
+    if code == "conversation_unverified" { return .Some("confirm the conversation ID from the source pane and pass --source-conversation ID") }
+    if code == "draft_present" { return .Some("leave the unsent draft alone") }
+    if code == "draft_unverified" { return .Some("check the pane; pasted text may remain in the input box") }
+    if code == "history_not_found" { return .Some("verify the conversation ID against the agent's history directory") }
+    if code == "key_reused" { return .Some("use a new --key for a different prompt or target") }
+    if code == "launch_blocked" { return .Some("answer the startup prompt in the new window; the source is untouched") }
+    if code == "launch_failed" { return .Some("check the new window; the source is untouched") }
+    if code == "name_in_use" { return .Some("choose another --name") }
+    if code == "no_input_box" { return .Some("check the pane; a menu or dialog may be open") }
+    if code == "no_match" { return .Some("try other words, or run list to see every agent") }
+    if code == "not_confirmed" { return .Some("check the pane, or repeat the same send to re-verify without retyping") }
+    if code == "accepted_not_acknowledged" { return .Some("the new agent may still reply; check its window before retrying") }
+    if code == "paste_unsafe" { return .Some("check the pane; the agent may still be starting") }
+    if code == "self_target" { return .Some("choose another agent's pane") }
+    if code == "session_not_found" { return .Some("run 'rex ls' to see available sessions") }
+    if code == "session_required" { return .Some("pass -s SESSION or --to-session SESSION; run 'rex ls' to see sessions") }
+    if code == "shell_not_ready" { return .Some("check the new window; the source is untouched") }
+    if code == "snapshot_not_found" { return .Some("run 'rex-agents snapshot' first or pass --snapshot FILE") }
+    if code == "state_not_sendable" { return .Some("check the pane; this agent reports an error or no usable status") }
+    if code == "target_changed" { return .Some("run status and choose the target again") }
+    if code == "target_locked" { return .Some("wait for the other send to finish, then try again") }
+    if code == "target_not_found" { return .Some("use a candidate's block_id, or run status to see every agent") }
+    if code == "wrong_harness" { return .Some("check your alias configuration in ~/.config/rex-agents/config.json") }
+    .None
+}
+
+priv fn read_text_arg(path_opt: Option<str>) -> Result<str, FleetError> needs { std.sys.Fs, std.sys.Stdio } {
+    let from_stdin = match path_opt {
+        .None => true,
+        .Some(p) => p == "-",
+    }
+    if from_stdin {
+        let bytes = try { std.sys.Stdio.read_all_bytes(4194304u64)? } catch {
+            std.sys.IoError { .. } => return .Err(FleetError { code: "bad_prompt", message: "cannot read standard input", exit_code: 3u8, extra_json: "" }),
+        }
+        let text = try { bytes.to_str()? } catch {
+            std.Malformed { .. } => return .Err(FleetError { code: "bad_prompt", message: "standard input is not valid UTF-8", exit_code: 3u8, extra_json: "" }),
+        }
+        return .Ok(text)
+    }
+    let .Some(p) = path_opt else { return .Ok("") }
+    let text = try { std.sys.Fs.read_text(p)? } catch {
+        std.sys.IoError { .. } => return .Err(FleetError { code: "bad_prompt", message: "cannot read ${p}", exit_code: 3u8, extra_json: "" }),
+        std.Malformed { .. } => return .Err(FleetError { code: "bad_prompt", message: "${p} is not valid UTF-8", exit_code: 3u8, extra_json: "" }),
+    }
+    .Ok(text)
+}
+
+priv fn write_out(s: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out(s)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn emit_error(cmd: str, code: str, message: str, extra_json: str, as_json: bool) needs { std.sys.Stdio } {
+    let hint_opt: Option<str> = if code == "usage" {
+        let h = if cmd.is_empty() { "for options and examples, run: rex-agents --help" } else { "for options and examples, run: rex-agents ${cmd} --help" }
+        .Some(h)
+    } else {
+        hint_for(code)
+    }
+    if as_json {
+        let hint_part = match hint_opt { .Some(h) => ",\"hint\":${jstr(h)}", .None => "" }
+        write_out("{\"schema\":${jstr(SCHEMA)},\"command\":${jstr(cmd)},\"ok\":false,\"error\":{\"code\":${jstr(code)},\"message\":${jstr(message)}${hint_part}${extra_json}}}\n")
+    } else {
+        std.sys.Stdio.eprintln("${code}: ${message}")
+        if hint_opt is .Some(h) { std.sys.Stdio.eprintln("  next: ${h}") }
+    }
+}
+
+priv fn render_plain(cmd: str, body_json: str) needs { std.sys.Stdio } {
+    let root = std.json.Cursor.new(std.bytes.of_str(body_json))
+    if cmd == "status" {
+        let count: u64 = 0u64
+        if cur_field(root, "agents") is .Some(ac) {
+            let it = ac
+            loop {
+                let next = try { it.next_elem()? } catch { std.json.Bad { .. } => break }
+                let .Some(a) = next else { break }
+                count += 1u64
+                let st = cur_str_or(a, "state", "unknown")
+                let h = cur_str_or(a, "harness", "?")
+                let bid = short_id(cur_str_or(a, "block_id", ""))
+                let sess = match cur_field(a, "session") { .Some(s) => cur_str_or(s, "label", ""), .None => "" }
+                let win = match cur_field(a, "window") { .Some(w) => cur_str_or(w, "label", ""), .None => "" }
+                let mod_s = match cur_field(a, "model") {
+                    .Some(m) => {
+                        let v = cur_str_or(m, "value", "-")
+                        if cur_str_or(m, "confidence", "") == "inferred" && v != "-" { "${v}?" } else { v }
+                    },
+                    .None => "-",
+                }
+                let cid_s = match cur_field(a, "conversation_id") {
+                    .Some(c) => {
+                        let v = cur_str_or(c, "value", "-")
+                        if cur_str_or(c, "confidence", "") == "inferred" && v != "-" { "${v}?" } else { v }
+                    },
+                    .None => "-",
+                }
+                let cwd_s = match cur_field(a, "cwd") { .Some(c) => cur_str_or(c, "value", "-"), .None => "-" }
+                let wait = match cur_str(a, "waiting_for") { .Some(w) => "  waiting for: ${w}", .None => "" }
+                write_out("${st}  ${h}  ${bid}  ${sess}/${win}  ${mod_s}  ${cid_s}  ${cwd_s}${wait}\n")
+            }
+        }
+        if count == 0u64 { std.sys.Stdio.eprintln("no matching agents") }
+        return
+    }
+
+    if cmd == "list" || cmd == "find" {
+        let count: u64 = 0u64
+        if cur_field(root, "agents") is .Some(ac) {
+            let it = ac
+            loop {
+                let next = try { it.next_elem()? } catch { std.json.Bad { .. } => break }
+                let .Some(a) = next else { break }
+                count += 1u64
+                let st = cur_str_or(a, "state", "unknown")
+                let age = fmt_age_one_unit(cur_i64(a, "idle_seconds"))
+                let h = cur_str_or(a, "harness", "?")
+                let bid = short_id(cur_str_or(a, "block_id", ""))
+                let mark = if cur_bool(a, "self") { "*" } else { " " }
+                let lbl = clip_chars("${cur_str_or(a, "session", "")}/${cur_str_or(a, "window", "")}", 44u64)
+                let task_s = match cur_field(a, "task") {
+                    .Some(tc) => {
+                        let tv = cur_str_or(tc, "value", "-")
+                        if tv != "-" && cur_str_or(tc, "confidence", "") == "inferred" { "${tv} ?" } else { tv }
+                    },
+                    .None => "-",
+                }
+                let wait = match cur_str(a, "waiting_for") { .Some(w) => "  [waiting for: ${w}]", .None => "" }
+                write_out("${st}  ${age}  ${h}  ${bid}${mark} ${lbl}  ${task_s}${wait}\n")
+            }
+        }
+        if count == 0u64 && cur_str(root, "outcome") is .None { std.sys.Stdio.eprintln("no matching agents") }
+        if cur_str(root, "hint") is .Some(h) {
+            let out_s = cur_str_or(root, "outcome", "")
+            std.sys.Stdio.eprintln("${out_s}: ${h}")
+        }
+        return
+    }
+
+    if cmd == "route" {
+        if cur_field(root, "selected") is .Some(sel) {
+            let alias = cur_str_or(sel, "alias", "")
+            let h = cur_str_or(sel, "harness", "")
+            let mod_tag = match cur_str(sel, "model") { .Some(m) => ", model=${m}", .None => ", model=harness-default" }
+            let eff_tag = match cur_str(sel, "effort") { .Some(e) => ", effort=${e}", .None => "" }
+            let kind = if cur_bool(sel, "explicit_override") { "override" } else { "auto" }
+            let rsn = cur_str_or(sel, "reason", "")
+            write_out("select: ${alias} (${h}${mod_tag}${eff_tag}, ${kind} — ${rsn})\n")
+            write_out("cmd:    ${cur_str_or(sel, "launch_command", "")}\n")
+        }
+        if cur_field(root, "quota") is .Some(q) {
+            write_out("quota:  ${cur_str_or(q, "receipt", "")}\n")
+        }
+        return
+    }
+
+    if cmd == "usage" {
+        write_out("ACCOUNT QUOTA\n")
+        if cur_field(root, "quota") is .Some(qc) {
+            let hs: Vec<str> = ["agy", "codex", "claude"]
+            for i in 0u64..hs.len() {
+                if cur_field(qc, hs[i]) is .Some(hq) {
+                    write_out("  ${cur_str_or(hq, "receipt", "")}\n")
+                }
+            }
+        }
+        let win = cur_str_or(root, "window", "5h")
+        let same_1h = win == "1h"
+        if cur_field(root, "fleet_summary") is .Some(fs) {
+            write_out("\nSWARMS / SESSIONS (window: ${win}; ${cur_i64(fs, "total_agents") ?? 0i64} live agents: ${cur_i64(fs, "active_agents") ?? 0i64} active, ${cur_i64(fs, "measured_agents") ?? 0i64} measured, ${cur_i64(fs, "unattributed_agents") ?? 0i64} unattributed)\n")
+        }
+        if cur_field(root, "groups") is .Some(gc) {
+            let it = gc
+            loop {
+                let next = try { it.next_elem()? } catch { std.json.Bad { .. } => break }
+                let .Some(g) = next else { break }
+                let sess = clip_chars(cur_str_or(g, "session", ""), 24u64)
+                let act = cur_i64(g, "active_count") ?? 0i64
+                let tot = cur_i64(g, "agent_count") ?? 0i64
+                let calls_w = match cur_field(g, "measured_tokens") { .Some(t) => cur_i64(t, "calls") ?? 0i64, .None => 0i64 }
+                let out_t = match cur_field(g, "measured_tokens") { .Some(t) => cur_i64(t, "output_tokens") ?? 0i64, .None => 0i64 }
+                let in_t = match cur_field(g, "measured_tokens") { .Some(t) => cur_i64(t, "uncached_input_tokens") ?? 0i64, .None => 0i64 }
+                let c1h = match cur_field(g, "rate_1h") { .Some(r) => cur_i64(r, "calls_per_hour") ?? 0i64, .None => 0i64 }
+                let calls_col = if same_1h { "1h:${calls_w} calls" } else { "1h:${c1h} calls  ${win}:${calls_w} calls" }
+                write_out("  ${sess}  ${act}/${tot} active  ${calls_col}  out:${fmt_compact_tokens(out_t)}  in:${fmt_compact_tokens(in_t)}\n")
+            }
+        }
+        if cur_field(root, "pare_back_candidates") is .Some(cc) {
+            let first = true
+            let it = cc
+            loop {
+                let next = try { it.next_elem()? } catch { std.json.Bad { .. } => break }
+                let .Some(c) = next else { break }
+                if first {
+                    write_out("\nPARE-BACK CANDIDATES (advisory only — nothing was stopped)\n")
+                    first = false
+                }
+                write_out("  [${cur_str_or(c, "priority", "")}] ${cur_str_or(c, "kind", "")} ${cur_str_or(c, "label", "")}: ${cur_str_or(c, "reason", "")}\n")
+            }
+        }
+        return
+    }
+
+    if cmd == "snapshot" {
+        write_out("${cur_str_or(root, "outcome", "")}: ${cur_i64(root, "count") ?? 0i64} agents -> ${cur_str_or(root, "snapshot_path", "")}\n")
+        return
+    }
+
+    if cmd == "recover" {
+        write_out("${cur_str_or(root, "outcome", "")}: ${cur_i64(root, "missing_count") ?? 0i64} missing of ${cur_i64(root, "snapshot_count") ?? 0i64} snapshotted\n")
+        if cur_field(root, "missing") is .Some(mc) {
+            let it = mc
+            loop {
+                let next = try { it.next_elem()? } catch { std.json.Bad { .. } => break }
+                let .Some(m) = next else { break }
+                let rcmd = cur_str_or(m, "resume_command", "-")
+                write_out("  [${cur_str_or(m, "action", "")}] ${cur_str_or(m, "session", "")}/${cur_str_or(m, "window", "")} (${cur_str_or(m, "harness", "")})  cmd: ${rcmd}\n")
+            }
+        }
+        return
+    }
+
+    // send, launch, handoff
+    let outcome = cur_str_or(root, "outcome", "")
+    let dup = if cur_bool(root, "duplicate") { " (already sent earlier)" } else { "" }
+    if cur_field(root, "target") is .Some(t) {
+        let win = match cur_field(t, "window") { .Some(w) => cur_str_or(w, "label", ""), .None => cur_str_or(root, "name", "") }
+        write_out("${outcome}${dup}: ${cur_str_or(t, "block_id", "")} ${win}\n")
+    } else {
+        write_out("${outcome}${dup}: ${cur_str_or(root, "name", "")} (${cur_str_or(root, "alias", "")})\n")
+    }
+    if cur_field(root, "routing") is .Some(r) {
+        let kind = if cur_bool(r, "explicit_override") { "override" } else { "auto" }
+        write_out("  route: ${cur_str_or(r, "alias", "")} (${cur_str_or(r, "harness", "")}, ${kind} — ${cur_str_or(r, "reason", "")})\n")
+    }
+    if cur_field(root, "model_dispatch") is .Some(md) {
+        write_out("  cmd:   ${cur_str_or(md, "launch_command", "")}\n")
+        let req = cur_str_or(md, "requested", "auto")
+        let disp = cur_str_or(md, "dispatched_model", "harness-default")
+        if cur_str(md, "dispatched_effort") is .Some(eff) { disp.push(" (effort=${eff})") }
+        let act = match cur_field(md, "actual_model") {
+            .Some(am) => "${cur_str_or(am, "value", "unknown")} (${cur_str_or(am, "confidence", "")}, ${cur_str_or(am, "evidence", "")})",
+            .None => "n/a (dry-run)",
+        }
+        write_out("  model: requested=${req} -> dispatched=${disp} | actual=${act}\n")
+    }
+    if cur_field(root, "quota") is .Some(q) {
+        write_out("  quota: ${cur_str_or(q, "receipt", "")}\n")
+    }
+    if cur_str(root, "evidence") is .Some(ev) { write_out("  evidence: ${ev}\n") }
+    if cur_str(root, "conversation_id") is .Some(cid) { write_out("  conversation_id: ${cid}\n") }
+    if cur_str(root, "handoff_id") is .Some(hid) { write_out("  handoff_id: ${hid}\n") }
+    if cur_str(root, "brief_path") is .Some(bp) { write_out("  brief_path: ${bp}\n") }
+    if cur_str(root, "stop_source") is .Some(ss) { write_out("  stop_source: ${ss}\n") }
+    if cur_str(root, "hint") is .Some(h) { write_out("  hint: ${h}\n") }
+}
+
+priv fn is_known_cmd(c: str) -> bool {
+    c == "list" || c == "find" || c == "status" || c == "route" || c == "launch" ||
+    c == "usage" || c == "send" || c == "handoff" || c == "snapshot" || c == "recover"
+}
+
+priv fn run_cli(args: [str]) -> u8 needs { CmdExec, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
+    let as_json = false
+    for i in 0u64..args.len() {
+        if args[i] == "--json" { as_json = true }
+    }
+    if args.is_empty() {
+        emit_error("", "usage", "expected list, find, status, route, launch, usage, send, handoff, snapshot, or recover", "", as_json)
+        return 2u8
+    }
+    if args[0u64] == "-h" || args[0u64] == "--help" || args[0u64] == "help" {
+        if args.len() >= 2u64 && is_known_cmd(args[1u64]) {
+            write_out(command_usage(args[1u64]))
+        } else {
+            write_out(main_usage())
+        }
+        return 0u8
+    }
+
+    let cmd = args[0u64]
+    if !is_known_cmd(cmd) {
+        emit_error("", "usage", "unknown command '${cmd}'", "", as_json)
+        return 2u8
+    }
+
+    // Parse options & positionals cleanly.
+    let opts: Map<str, str> = Map.new()
+    let flags: Set<str> = Set.new()
+    let pos: Vec<str> = []
+    let only_pos = false
+
+    let switch_names: Vec<str> = ["--json", "--dry-run", "--resend", "--stop-source", "--live", "--all-groups", "--revive"]
+    let valued_names: Vec<str> = [
+        "--session", "--server", "--config", "--rex-bin", "--quota-bin", "--state-dir", "--home", "--proc",
+        "--state", "--harness", "--prefer", "--model", "--effort", "--alias", "--name", "--cwd",
+        "--to-session", "--prompt", "--prompt-file", "--brief-file", "--when-busy", "--key",
+        "--verify-timeout", "--ready-timeout", "--ack-timeout", "--source-conversation",
+        "--window", "--top", "--out", "--snapshot",
+    ]
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let raw = args[i]
+        if !only_pos && (raw == "-h" || raw == "--help") {
+            write_out(command_usage(cmd))
+            return 0u8
+        }
+        if only_pos || !raw.starts_with("-") || raw == "-" {
+            pos.push(raw.clone())
+            i += 1u64
+            continue
+        }
+        if raw == "--" {
+            only_pos = true
+            i += 1u64
+            continue
+        }
+        let key = raw.clone()
+        let val_opt: Option<str> = .None
+        if key.starts_with("--") {
+            let eq = try { key.find("=")? } catch { NotFound { .. } => key.len() }
+            if eq < key.len() {
+                val_opt = .Some(key[(eq + 1u64)..key.len()].clone())
+                key = key[0u64..eq].clone()
+            }
+        }
+        if key == "-s" { key = "--session" }
+        if key == "-S" { key = "--server" }
+
+        if val_opt is .None && switch_names.contains(key) {
+            flags.insert(key)
+            i += 1u64
+        } else if valued_names.contains(key) {
+            let val = match val_opt {
+                .Some(v) => v,
+                .None => {
+                    if i + 1u64 >= args.len() {
+                        emit_error(cmd, "usage", "${key} needs a value", "", as_json)
+                        return 2u8
+                    }
+                    i += 1u64
+                    args[i].clone()
+                },
+            }
+            opts.insert(key, val)
+            i += 1u64
+        } else {
+            emit_error(cmd, "usage", "${cmd} has no option ${key}", "", as_json)
+            return 2u8
+        }
+    }
+
+    let home = opts.lookup("--home") ?? (std.sys.Env.var("HOME") ?? "/tmp")
+    let state_dir = opts.lookup("--state-dir") ?? "${home}/.local/state/rex-agents"
+    let config_path = opt_or(opts.lookup("--config"), std.sys.Env.var("REX_AGENTS_CONFIG"))
+    let cfg = load_config(config_path, home)
+    let quota_override: Option<Vec<str>> = match opts.lookup("--quota-bin") {
+        .Some(qb) => .Some([qb, "--all-groups", "--json"]),
+        .None => .None,
+    }
+    let ctx = FleetCtx {
+        rex: RexClient { binary: opts.lookup("--rex-bin") ?? "rex", server: opts.lookup("--server") },
+        proc_root: opts.lookup("--proc") ?? "/proc",
+        home: home.clone(),
+        state_dir,
+        config: move cfg,
+        quota_cmd_override: quota_override,
+        own_block: std.sys.Env.var("REX_BLOCK"),
+        own_session: std.sys.Env.var("REX_SESSION"),
+    }
+
+    let session = opts.lookup("--session")
+    let state_f = opts.lookup("--state")
+    let harness_f = opts.lookup("--harness")
+    let live_q = flags.contains("--live")
+    let dry_run = flags.contains("--dry-run")
+
+    let res: Result<(str, u8), FleetError> = if cmd == "status" {
+        if pos.len() > 1u64 {
+            emit_error(cmd, "usage", "unexpected argument '${pos[1u64]}'", "", as_json)
+            return 2u8
+        }
+        let needle = if pos.is_empty() { "" } else { ascii_lower(pos[0u64]) }
+        match discover_agents(ctx, session) {
+            .Err(e) => .Err(e),
+            .Ok(all) => {
+                let rows: Vec<str> = []
+                for ai in 0u64..all.len() {
+                    let a = all[ai]
+                    if state_f is .Some(sf) { if a.state != sf { continue } }
+                    if harness_f is .Some(hf) { if a.process.agent != hf { continue } }
+                    let r = agent_report_json(a)
+                    if needle.is_empty() || ascii_lower(r).contains(needle) { rows.push(r) }
+                }
+                .Ok(("\"agents\":${jraw_array(rows)}", 0u8))
+            },
+        }
+    } else if cmd == "list" {
+        if !pos.is_empty() {
+            emit_error(cmd, "usage", "unexpected argument '${pos[0u64]}'", "", as_json)
+            return 2u8
+        }
+        match discover_agents(ctx, session) {
+            .Err(e) => .Err(e),
+            .Ok(all) => {
+                let sorted = sort_agents_by_activity(mut all)
+                let now_ts = now_secs()
+                let rows: Vec<str> = []
+                for ai in 0u64..sorted.len() {
+                    let a = sorted[ai]
+                    if state_f is .Some(sf) { if a.state != sf { continue } }
+                    if harness_f is .Some(hf) { if a.process.agent != hf { continue } }
+                    rows.push(agent_listing_json(a, now_ts, ctx.own_block == .Some(a.pane.block_id.clone())))
+                }
+                .Ok(("\"agents\":${jraw_array(rows)}", 0u8))
+            },
+        }
+    } else if cmd == "find" {
+        if pos.is_empty() {
+            emit_error(cmd, "usage", "find needs words to look for", "", as_json)
+            return 2u8
+        }
+        match cmd_find(ctx, std.text.join(pos, " "), session, state_f, harness_f) {
+            .Ok(body) => .Ok((body, 0u8)),
+            .Err(e) => .Err(e),
+        }
+    } else if cmd == "route" {
+        if !pos.is_empty() {
+            emit_error(cmd, "usage", "unexpected argument '${pos[0u64]}'", "", as_json)
+            return 2u8
+        }
+        match resolve_dispatch(ctx.config, opts.lookup("--alias"), opts.lookup("--prefer"), opts.lookup("--model"), opts.lookup("--effort")) {
+            .Err { message } => {
+                emit_error(cmd, "usage", message, "", as_json)
+                return 2u8
+            },
+            .Ok { value } => {
+                let d = decide_route(ctx.config, value, effective_quota_cmd(ctx), ctx.state_dir, live_q, flags.contains("--all-groups"))
+                let body = route_decision_json(d)
+                .Ok((body[1u64..(body.len() - 1u64)].clone(), 0u8))
+            },
+        }
+    } else if cmd == "launch" {
+        let .Some(name) = opts.lookup("--name") else {
+            emit_error(cmd, "usage", "launch needs --name", "", as_json)
+            return 2u8
+        }
+        if opts.contains("--prompt") && opts.contains("--prompt-file") {
+            emit_error(cmd, "usage", "pass --prompt or --prompt-file, not both", "", as_json)
+            return 2u8
+        }
+        let pref = match resolve_dispatch(ctx.config, opts.lookup("--alias"), opts.lookup("--prefer"), opts.lookup("--model"), opts.lookup("--effort")) {
+            .Ok { value } => value,
+            .Err { message } => {
+                emit_error(cmd, "usage", message, "", as_json)
+                return 2u8
+            },
+        }
+        let prompt_opt: Option<str> = if opts.lookup("--prompt") is .Some(p) {
+            .Some(p)
+        } else if opts.lookup("--prompt-file") is .Some(pf) {
+            match read_text_arg(.Some(pf)) {
+                .Ok(t) => .Some(t),
+                .Err(e) => {
+                    emit_error(cmd, e.code, e.message, e.extra_json, as_json)
+                    return e.exit_code
+                },
+            }
+        } else { .None }
+        let cwd = opts.lookup("--cwd") ?? (std.sys.Env.var("PWD") ?? home)
+        let ready_to = try { std.num.parse_i64(opts.lookup("--ready-timeout") ?? "60")? } catch { std.Malformed { .. } => 60i64, std.Overflow { .. } => 60i64 }
+        let verify_to = try { std.num.parse_i64(opts.lookup("--verify-timeout") ?? "20")? } catch { std.Malformed { .. } => 20i64, std.Overflow { .. } => 20i64 }
+        cmd_launch(ctx, LaunchOptions {
+            pref,
+            name,
+            session: opt_or(opts.lookup("--to-session"), session),
+            cwd,
+            prompt: prompt_opt,
+            dry_run,
+            live_quota: live_q,
+            ready_timeout: ready_to,
+            verify_timeout: verify_to,
+        })
+    } else if cmd == "usage" {
+        if !pos.is_empty() {
+            emit_error(cmd, "usage", "unexpected argument '${pos[0u64]}'", "", as_json)
+            return 2u8
+        }
+        let top_n: u64 = match opts.lookup("--top") {
+            .Some(ts) => {
+                let parsed = try { std.num.parse_u64(ts)? } catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
+                if parsed == 0u64 {
+                    emit_error(cmd, "usage", "--top needs a positive integer", "", as_json)
+                    return 2u8
+                }
+                parsed
+            },
+            .None => 0u64,
+        }
+        match cmd_usage(ctx, UsageOptions { window: opts.lookup("--window") ?? "5h", session, harness: harness_f, top: top_n, live_quota: live_q }) {
+            .Ok(body) => .Ok((body, 0u8)),
+            .Err(e) => .Err(e),
+        }
+    } else if cmd == "send" {
+        if pos.is_empty() {
+            emit_error(cmd, "usage", "send needs a target", "", as_json)
+            return 2u8
+        }
+        if pos.len() > 2u64 {
+            emit_error(cmd, "usage", "unexpected argument '${pos[2u64]}'", "", as_json)
+            return 2u8
+        }
+        let inline_p = pos.len() == 2u64
+        if inline_p && opts.contains("--prompt-file") {
+            emit_error(cmd, "bad_prompt", "pass the prompt or --prompt-file, not both", "", as_json)
+            return 3u8
+        }
+        let mode_raw = opts.lookup("--when-busy") ?? "queue"
+        if mode_raw != "queue" && mode_raw != "steer" && mode_raw != "refuse" {
+            emit_error(cmd, "usage", "--when-busy must be one of: queue, steer, refuse", "", as_json)
+            return 2u8
+        }
+        let mode = if mode_raw == "refuse" { "idle-only" } else { mode_raw }
+        let timeout_s = try { std.num.parse_i64(opts.lookup("--verify-timeout") ?? "20")? } catch { std.Malformed { .. } => 20i64, std.Overflow { .. } => 20i64 }
+        let raw_prompt = if inline_p {
+            pos[1u64].clone()
+        } else {
+            match read_text_arg(opts.lookup("--prompt-file")) {
+                .Ok(t) => t,
+                .Err(e) => {
+                    emit_error(cmd, e.code, e.message, e.extra_json, as_json)
+                    return e.exit_code
+                },
+            }
+        }
+        match resolve_target(ctx, pos[0u64], session) {
+            .Err(e) => .Err(e),
+            .Ok(agent) => match cmd_send(ctx, agent, raw_prompt, SendOptions { mode, key: opts.lookup("--key"), resend: flags.contains("--resend"), dry_run, timeout_secs: timeout_s }) {
+                .Err(e) => .Err(e),
+                .Ok(sr) => {
+                    let code: u8 = if sr.outcome == "not_confirmed" { 4u8 } else { 0u8 }
+                    .Ok(("\"target\":${agent_report_json(agent)},${sr.json_fields}", code))
+                },
+            },
+        }
+    } else if cmd == "handoff" {
+        if pos.len() != 1u64 {
+            emit_error(cmd, "usage", "handoff needs a single source target", "", as_json)
+            return 2u8
+        }
+        let .Some(name) = opts.lookup("--name") else {
+            emit_error(cmd, "usage", "handoff needs --name", "", as_json)
+            return 2u8
+        }
+        let .Some(bfile) = opts.lookup("--brief-file") else {
+            emit_error(cmd, "usage", "handoff needs --brief-file", "", as_json)
+            return 2u8
+        }
+        let pref = match resolve_dispatch(ctx.config, opts.lookup("--alias"), opts.lookup("--prefer"), opts.lookup("--model"), opts.lookup("--effort")) {
+            .Ok { value } => value,
+            .Err { message } => {
+                emit_error(cmd, "usage", message, "", as_json)
+                return 2u8
+            },
+        }
+        let brief = match read_text_arg(.Some(bfile)) {
+            .Ok(t) => t,
+            .Err(e) => {
+                emit_error(cmd, e.code, e.message, e.extra_json, as_json)
+                return e.exit_code
+            },
+        }
+        let ready_to = try { std.num.parse_i64(opts.lookup("--ready-timeout") ?? "60")? } catch { std.Malformed { .. } => 60i64, std.Overflow { .. } => 60i64 }
+        let ack_to = try { std.num.parse_i64(opts.lookup("--ack-timeout") ?? "120")? } catch { std.Malformed { .. } => 120i64, std.Overflow { .. } => 120i64 }
+        match resolve_target(ctx, pos[0u64], session) {
+            .Err(e) => .Err(e),
+            .Ok(src) => cmd_handoff(ctx, src, HandoffOptions {
+                pref,
+                name,
+                brief,
+                session: opts.lookup("--to-session"),
+                cwd: opts.lookup("--cwd"),
+                source_conversation: opts.lookup("--source-conversation"),
+                stop_source: flags.contains("--stop-source"),
+                dry_run,
+                live_quota: live_q,
+                ready_timeout: ready_to,
+                ack_timeout: ack_to,
+            }),
+        }
+    } else if cmd == "snapshot" {
+        match cmd_snapshot(ctx, opts.lookup("--out"), session) {
+            .Ok(body) => .Ok((body, 0u8)),
+            .Err(e) => .Err(e),
+        }
+    } else {
+        match cmd_recover(ctx, opts.lookup("--snapshot"), session, flags.contains("--revive"), dry_run) {
+            .Ok(body) => .Ok((body, 0u8)),
+            .Err(e) => .Err(e),
+        }
+    }
+
+    match res {
+        .Err(e) => {
+            emit_error(cmd, e.code, e.message, e.extra_json, as_json)
+            e.exit_code
+        },
+        .Ok((fields, code)) => {
+            let ok_str = if code == 0u8 { "true" } else { "false" }
+            let full = "{\"schema\":${jstr(SCHEMA)},\"command\":${jstr(cmd)},\"ok\":${ok_str},${fields}}"
+            if as_json {
+                write_out("${full}\n")
+            } else {
+                render_plain(cmd, full)
+            }
+            code
+        },
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, LiveExec } {
+        run_cli(std.os.args())
+    }
+}

@@ -1,0 +1,288 @@
+namespace rex_agents
+
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+/// Convert a VT ANSI capture to text lines, optionally dropping dim placeholder text (`SGR 2`).
+/// When a composer box is focused, the cursor highlights the placeholder's first character with
+/// inverse video (`SGR 7`) instead of dimming it, so a single inverse character immediately before
+/// dim text is dropped too.
+pub fn screen_lines(vt: str, keep_dim: bool) -> Vec<str> {
+    let rows: Vec<str> = []
+    let dim = false
+    let inverse = false
+    let raw_lines = vt.lines()
+
+    for li in 0u64..raw_lines.len() {
+        let raw = raw_lines[li]
+        let out = std.bytes.Bytes.new()
+        let cursor_mark: Option<u64> = .None
+        let at: u64 = 0u64
+
+        while at < raw.len() {
+            let b = raw.byte(at)
+            if b != 27u8 {
+                let end = at + 1u64
+                while end < raw.len() && raw.byte(end) != 27u8 {
+                    end += 1u64
+                }
+                let text = raw[at..end]
+                at = end
+                if keep_dim || !dim {
+                    // Check if text is a single UTF-8 codepoint while inverse video is active.
+                    let single_cp = if !text.is_empty() {
+                        let dec = std.text.decode_char(text, 0u64)
+                        dec.len == text.len()
+                    } else { false }
+                    if inverse && single_cp {
+                        cursor_mark = .Some(out.len())
+                    } else {
+                        cursor_mark = .None
+                    }
+                    out.push_str(text)
+                } else if cursor_mark is .Some(mark) {
+                    // Drop the single inverse cursor cell right before dim ghost text.
+                    let kept = out.view_of()[0u64..mark]
+                    let next_buf = std.bytes.Bytes.with_capacity(mark)
+                    next_buf.push_bytes(kept)
+                    out = move next_buf
+                    cursor_mark = .None
+                }
+                continue
+            }
+
+            // Escape sequence.
+            if at + 1u64 >= raw.len() { break }
+            let next = raw.byte(at + 1u64)
+            if next == '[' {
+                let p = at + 2u64
+                while p < raw.len() && !(raw.byte(p) >= 64u8 && raw.byte(p) <= 126u8) {
+                    p += 1u64
+                }
+                let params = raw[(at + 2u64)..p].clone()
+                let final_b: u8 = if p < raw.len() { raw.byte(p) } else { 0u8 }
+                at = if p < raw.len() { p + 1u64 } else { raw.len() }
+                if final_b == 'm' {
+                    if params.is_empty() {
+                        dim = false
+                        inverse = false
+                    } else {
+                        let codes = params.split(";")
+                        let ci: u64 = 0u64
+                        while ci < codes.len() {
+                            let c = codes[ci]
+                            let n = try { std.num.parse_u64(c)? } catch {
+                                std.Malformed { .. } => 999u64,
+                                std.Overflow { .. } => 999u64,
+                            }
+                            if n == 0u64 || c.is_empty() {
+                                dim = false
+                                inverse = false
+                            } else if n == 2u64 {
+                                dim = true
+                            } else if n == 22u64 {
+                                dim = false
+                            } else if n == 7u64 {
+                                inverse = true
+                            } else if n == 27u64 {
+                                inverse = false
+                            } else if (n == 38u64 || n == 48u64) && ci + 1u64 < codes.len() {
+                                let mode = codes[ci + 1u64]
+                                if mode == "5" { ci += 2u64 } else if mode == "2" { ci += 4u64 }
+                            }
+                            ci += 1u64
+                        }
+                    }
+                }
+            } else if next == ']' {
+                // OSC sequence terminated by BEL (7) or ST (ESC \).
+                let p = at + 2u64
+                while p < raw.len() {
+                    if raw.byte(p) == 7u8 {
+                        p += 1u64
+                        break
+                    }
+                    if raw.byte(p) == 27u8 && p + 1u64 < raw.len() && raw.byte(p + 1u64) == '\\' {
+                        p += 2u64
+                        break
+                    }
+                    p += 1u64
+                }
+                at = p
+            } else {
+                at += 2u64
+            }
+        }
+        let line = bytes_to_str_opt(out) ?? ""
+        rows.push(line)
+    }
+    rows
+}
+
+/// True when a line is a horizontal rule framing a composer box (Unicode ─/━/─ or ASCII ---).
+priv fn is_rule(line: str) -> bool {
+    let trimmed = line.trim()
+    if trimmed.is_empty() { return false }
+    let count: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos < trimmed.len() {
+        let dec = std.text.decode_char(trimmed, pos)
+        let cp = dec.c
+        let ok = cp == 0x2500u32 || cp == 0x2501u32 || cp == 0x2550u32 || cp == 0x254Cu32 || cp == '-' || cp == '='
+        if !ok { return false }
+        count += 1u64
+        let step: u64 = if dec.len > 0u64 { dec.len } else { 1u64 }
+        pos += step
+    }
+    count >= 20u64
+}
+
+/// Strip a composer prompt marker (`>`, `›`, `❯`) from the start of a line.
+priv fn strip_prompt_marker(line: str) -> Option<str> {
+    let t = line.trim()
+    if t.starts_with(">") { return .Some(t[1u64..t.len()].trim()) }
+    if t.starts_with("›") { return .Some(t[3u64..t.len()].trim()) }
+    if t.starts_with("❯") { return .Some(t[3u64..t.len()].trim()) }
+    .None
+}
+
+/// Extract the text currently inside the agent's input composer box.
+/// Returns `.None` when no input box is visible (e.g. approval dialog or menu is open).
+pub fn composer_text(vt: str, keep_dim: bool) -> Option<str> {
+    let rows = screen_lines(vt, keep_dim)
+    let rules: Vec<u64> = []
+    for i in 0u64..rows.len() {
+        if is_rule(rows[i]) { rules.push(i) }
+    }
+
+    // 1. Framed composer box between the last two horizontal rules (Claude / AGY style).
+    if rules.len() >= 2u64 {
+        let top = rules[rules.len() - 2u64]
+        let bot = rules[rules.len() - 1u64]
+        if bot > top + 1u64 && bot - top <= 14u64 {
+            let body: Vec<str> = []
+            let saw_marker = false
+            for i in (top + 1u64)..bot {
+                let row = rows[i]
+                if !saw_marker {
+                    if strip_prompt_marker(row) is .Some(rest) {
+                        saw_marker = true
+                        if !rest.is_empty() { body.push(rest) }
+                    } else if !row.trim().is_empty() {
+                        body.push(row.trim())
+                    }
+                } else {
+                    let trimmed = row.trim()
+                    if !trimmed.is_empty() { body.push(trimmed) }
+                }
+            }
+            if saw_marker {
+                return .Some(std.text.join(body, "\n"))
+            }
+        }
+    }
+
+    // 2. Unframed prompt line near the bottom (Codex style: `› ...` or `> ...`).
+    let start: u64 = if rows.len() > 8u64 { rows.len() - 8u64 } else { 0u64 }
+    let idx = rows.len()
+    while idx > start {
+        idx -= 1u64
+        if strip_prompt_marker(rows[idx]) is .Some(rest) {
+            return .Some(rest)
+        }
+    }
+    .None
+}
+
+/// Detect queued follow-up prompts displayed above the composer box.
+pub fn queued_region(harness: str, vt: str) -> Option<str> {
+    let rows = screen_lines(vt, true)
+    if harness == "codex" {
+        let header: Option<u64> = .None
+        for i in 0u64..rows.len() {
+            if rows[i].contains("Queued follow-up") || rows[i].contains("Queued message") {
+                header = .Some(i)
+            }
+        }
+        let .Some(h) = header else { return .None }
+        let items: Vec<str> = []
+        for i in (h + 1u64)..rows.len() {
+            if is_rule(rows[i]) { break }
+            let t = rows[i].trim()
+            if !t.is_empty() { items.push(t) }
+        }
+        return .Some(std.text.join(items, "\n"))
+    }
+    if harness == "agy" {
+        let items: Vec<str> = []
+        for i in 0u64..rows.len() {
+            let t = rows[i].trim()
+            if t.starts_with("▸") && t.contains("alt+m to send") {
+                items.push(t)
+            }
+        }
+        return if items.is_empty() { .None } else { .Some(std.text.join(items, "\n")) }
+    }
+    // Claude Code
+    let found = for i in 0u64..rows.len() {
+        if rows[i].contains("Queued · ctrl+enter to send now") { break true }
+    } else { false }
+    if found { .Some("") } else { .None }
+}
+
+/// Confirm that the visible composer draft corresponds to the pasted prompt, tolerating
+/// harness paste-abbreviation banners like `[Pasted text #1 +12 lines]`.
+pub fn draft_matches(draft: str, prompt: str) -> bool {
+    let d = collapse_ws(draft)
+    let p = collapse_ws(prompt)
+    if d.is_empty() || p.is_empty() { return false }
+    if d == p { return true }
+    if d.contains("[Pasted text") || d.contains("[pasted") { return true }
+    // Handle single-line truncation with ellipsis or wrapped prefix/suffix match.
+    let prefix_len: u64 = if p.len() > 24u64 { p.floor_char_boundary(24u64) } else { p.len() }
+    let head = p[0u64..prefix_len]
+    d.contains(head) || p.contains(d)
+}
+
+/// Match whole consecutive lines (agents can merge queued prompts into one message).
+pub fn contains_lines(text: str, prompt: str) -> bool {
+    let norm_text = "\n"
+    let tlines = text.trim().lines()
+    for i in 0u64..tlines.len() {
+        norm_text.push(collapse_ws(tlines[i]))
+        norm_text.push("\n")
+    }
+    let norm_prompt = "\n"
+    let plines = prompt.trim().lines()
+    for i in 0u64..plines.len() {
+        norm_prompt.push(collapse_ws(plines[i]))
+        norm_prompt.push("\n")
+    }
+    norm_text.contains(norm_prompt)
+}
+
+pub fn check_prompt(raw: str, allow_command: bool) -> Result<str, str> {
+    let cleaned = raw.replace("\r\n", "\n").trim()
+    if cleaned.is_empty() { return .Err("the prompt is empty") }
+    for i in 0u64..cleaned.len() {
+        let b = cleaned.byte(i)
+        if (b < 32u8 && b != '\n' && b != '\t') || b == 127u8 {
+            return .Err("the prompt contains terminal control characters")
+        }
+    }
+    if !allow_command && (cleaned.starts_with("/") || cleaned.starts_with("!")) {
+        return .Err("slash and shell commands are not sent as prompts")
+    }
+    .Ok(cleaned)
+}
+
+pub fn is_printable_name(name: str) -> bool {
+    if name.is_empty() || name.starts_with("-") { return false }
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        if b < 32u8 || b == 127u8 { return false }
+    }
+    true
+}

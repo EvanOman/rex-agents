@@ -1,0 +1,156 @@
+namespace rex_agents
+
+// Deterministic Blood-native tests using typed effect layers (`std.sys.MemFs`,
+// `std.sys.Clock.Fixed`, and a scripted `CmdExec` layer) with zero OS subprocesses.
+
+priv layer StubExec: CmdExec {
+    fn run_cmd(_program: str, _args: [str], _stdin_data: Option<str>, _timeout_ms: u64) -> CmdOutput {
+        CmdOutput { exit_code: 1i64, timed_out: false, stdout: "", stderr: "stub" }
+    }
+}
+
+test "screen parser separates dim ghost suggestion from real typed draft" {
+    // Focused Claude-style composer: inverse first char 'T' followed by SGR 2 dim ghost text.
+    let vt = "────────────────────────────────────────────────────────────\n> \x1b[7mT\x1b[27;2mry typing a prompt\x1b[0m\n────────────────────────────────────────────────────────────\n"
+    let real_draft = composer_text(vt, false)
+    let with_dim = composer_text(vt, true)
+    assert(real_draft == .Some(""))
+    assert(with_dim == .Some("Try typing a prompt"))
+
+    // Real user draft (not dim) must be detected so send refuses.
+    let typed_vt = "────────────────────────────────────────────────────────────\n> keep my unsent draft\n────────────────────────────────────────────────────────────\n"
+    assert(composer_text(typed_vt, false) == .Some("keep my unsent draft"))
+}
+
+test "redaction strips secrets, emails, links, and control chars" {
+    assert(task_line("Rotate sk-test-abcdefghijklmnop1234 today.") == "Rotate [redacted] today")
+    assert(task_line("Set password: hunter2 now") == "Set password: [redacted] now")
+    assert(task_line("Use API_KEY=secretvalue123 here") == "Use [redacted] here")
+    assert(task_line("Mail alice@example.com about https://example.test/x") == "Mail [address] about [link]")
+}
+
+test "config dispatch resolves shortcuts and rejects invalid effort or unknown models" {
+    let cfg = default_config()
+    let sample_cfg = "{\"aliases\":{\"codex-pro\":{\"provider\":\"codex\",\"command\":\"codex -c check_for_update_on_startup=false\",\"default_model\":\"gpt-5.2-pro\"},\"agy-pro\":{\"provider\":\"agy\",\"command\":\"agy\",\"default_model\":\"gemini-pro-high\",\"quota_group\":\"AGY (Gemini)\"}},\"model_shortcuts\":{\"pro\":{\"provider\":\"codex\",\"model\":\"gpt-5.2-pro\"},\"mini\":{\"provider\":\"codex\",\"model\":\"gpt-5-mini\"},\"gem\":{\"provider\":\"agy\",\"model_prefix\":\"gemini-pro\",\"default_effort\":\"high\",\"efforts\":[\"low\",\"medium\",\"high\",\"xhigh\"],\"quota_group\":\"AGY (Gemini)\"}}}"
+    parse_config_json(sample_cfg, mut cfg)
+
+    let r_pro = resolve_dispatch(cfg, .None, .Some("pro"), .None, .Some("high"))
+    assert(r_pro is .Ok { .. })
+    if r_pro is .Ok { value } {
+        assert(value.alias == "codex-pro")
+        assert(value.model == .Some("gpt-5.2-pro"))
+        assert(value.launch_command == "codex -c check_for_update_on_startup=false -m gpt-5.2-pro -c model_reasoning_effort=high")
+    }
+
+    let r_mini = resolve_dispatch(cfg, .None, .Some("mini"), .None, .Some("medium"))
+    assert(r_mini is .Ok { .. })
+    if r_mini is .Ok { value } {
+        assert(value.model == .Some("gpt-5-mini"))
+        assert(value.launch_command == "codex -c check_for_update_on_startup=false -m gpt-5-mini -c model_reasoning_effort=medium")
+    }
+
+    let r_gem = resolve_dispatch(cfg, .None, .Some("gem"), .None, .Some("xhigh"))
+    assert(r_gem is .Ok { .. })
+    if r_gem is .Ok { value } {
+        assert(value.alias == "agy-pro")
+        assert(value.model == .Some("gemini-pro-xhigh"))
+        assert(value.launch_command == "agy --model gemini-pro-xhigh --effort xhigh")
+    }
+
+    // Invalid effort for codex and conflicting slug vs effort must be rejected cleanly.
+    let bad_eff = resolve_dispatch(cfg, .None, .Some("pro"), .None, .Some("max"))
+    assert(bad_eff is .Err { .. })
+    let bad_conflict = resolve_dispatch(cfg, .None, .Some("gemini-pro-high"), .None, .Some("xhigh"))
+    assert(bad_conflict is .Err { .. })
+    let bad_unknown = resolve_dispatch(cfg, .None, .Some("nonexistent-model"), .None, .None)
+    assert(bad_unknown is .Err { .. })
+}
+
+test "quota pacing normalizes different reset horizons against uniform distribution" {
+    let raw = "{\"services\":{\"agy\":{\"status\":\"ok\",\"groups\":[{\"name\":\"Gemini\",\"label\":\"AGY (Gemini)\",\"windows\":[{\"window\":\"5h\",\"label\":\"5hr\",\"used_pct\":48.0,\"remaining_pct\":52.0,\"resets_in_seconds\":1200,\"expired\":false},{\"window\":\"weekly\",\"label\":\"Weekly\",\"used_pct\":77.0,\"remaining_pct\":23.0,\"resets_in_seconds\":97200,\"expired\":false}]}],\"freshness\":{\"stale\":false,\"age_seconds\":30}},\"codex\":{\"status\":\"ok\",\"windows\":[{\"window\":\"weekly\",\"label\":\"Weekly\",\"used_pct\":10.0,\"remaining_pct\":90.0,\"resets_in_seconds\":590400,\"expired\":false}],\"freshness\":{\"stale\":false,\"age_seconds\":30}}}}"
+    let snap = QuotaSnapshot { ok: true, error: "", raw_json: raw }
+    let agy_q = evaluate_provider_quota("agy", "AGY (Gemini)", .None, snap, [], 1700000000i64)
+    let cdx_q = evaluate_provider_quota("codex", "", .None, snap, [], 1700000000i64)
+    // AGY weekly is 77% used at 83.9% elapsed -> under pace (~1.43x headroom).
+    // Codex weekly is 10% used at 2.4% elapsed -> over pace (~0.92x headroom).
+    assert(agy_q.trend == "under_pace")
+    assert(cdx_q.trend == "over_pace")
+    assert(agy_q.routing_score > cdx_q.routing_score)
+}
+
+test "token scanner normalizes codex cached input and deduplicates claude streaming rows" {
+    provide { std.sys.MemFs } {
+        let dir_ok = try { std.sys.Fs.make_dir_all("/mem/logs")?; true } catch { std.sys.IoError { .. } => false }
+        assert(dir_ok)
+
+        let codex_jsonl = "{\"type\":\"token_usage_record\",\"timestamp\":\"2026-06-01T12:00:00Z\",\"payload\":{\"usage\":{\"input_tokens\":100000,\"cached_input_tokens\":95000,\"cache_write_input_tokens\":0,\"output_tokens\":4000,\"reasoning_output_tokens\":1000}}}\n"
+        let w1 = try { std.sys.Fs.write("/mem/logs/codex.jsonl", std.bytes.of_str(codex_jsonl))?; true } catch { std.sys.IoError { .. } => false }
+        assert(w1)
+
+        let now_ts = parse_rfc3339_secs("2026-06-01T12:05:00Z")
+        let scan_c = scan_token_usage("codex", .Some("/mem/logs/codex.jsonl"), now_ts, 18000i64)
+        assert(scan_c.metering == "measured")
+        assert(scan_c.window_tokens.calls == 1i64)
+        assert(scan_c.window_tokens.uncached_input == 5000i64)
+        assert(scan_c.window_tokens.cache_read == 95000i64)
+        assert(scan_c.window_tokens.output == 4000i64)
+
+        let claude_jsonl = "{\"type\":\"assistant\",\"timestamp\":\"2026-06-01T12:00:00Z\",\"requestId\":\"req_1\",\"message\":{\"id\":\"m1\",\"usage\":{\"input_tokens\":100,\"cache_creation_input_tokens\":500,\"cache_read_input_tokens\":10000,\"output_tokens\":200}}}\n{\"type\":\"assistant\",\"timestamp\":\"2026-06-01T12:00:01Z\",\"requestId\":\"req_1\",\"message\":{\"id\":\"m1\",\"usage\":{\"input_tokens\":100,\"cache_creation_input_tokens\":500,\"cache_read_input_tokens\":10000,\"output_tokens\":1200}}}\n"
+        let w2 = try { std.sys.Fs.write("/mem/logs/claude.jsonl", std.bytes.of_str(claude_jsonl))?; true } catch { std.sys.IoError { .. } => false }
+        assert(w2)
+
+        let scan_cl = scan_token_usage("claude", .Some("/mem/logs/claude.jsonl"), now_ts, 18000i64)
+        assert(scan_cl.window_tokens.calls == 1i64)
+        assert(scan_cl.window_tokens.output == 1200i64)
+        assert(scan_cl.window_tokens.cache_write == 500i64)
+    }
+}
+
+test "intent matcher ranks typo-tolerant matches above unrelated threads" {
+    let docs: Vec<MatchDoc> = [
+        MatchDoc {
+            name_texts: ["billing-audit", "work"],
+            task_texts: ["Review quarterly invoice reconciliation"],
+            dir_texts: ["billing"],
+            prompt_texts: [],
+            reply_texts: [],
+        },
+        MatchDoc {
+            name_texts: ["shader-lab", "graphics"],
+            task_texts: ["Optimize terrain water reflection shader"],
+            dir_texts: ["shaders"],
+            prompt_texts: [],
+            reply_texts: [],
+        },
+    ]
+    let ranked = rank_docs(docs, "invoce reconcilition")
+    assert(ranked.scores[0u64].score > ranked.scores[1u64].score)
+    assert(ranked.scores[0u64].score >= 0.4)
+}
+
+test "last_flag_value picks overridden model when alias prepends default" {
+    let argv: Vec<str> = ["agy", "--model", "gemini-pro-high", "--model", "gemini-pro-xhigh"]
+    assert(last_flag_value(argv, ["--model", "-m"]) == .Some("gemini-pro-xhigh"))
+}
+
+test "proc discovery reads virtual files and matches agent under MemFs" {
+    provide { std.sys.MemFs, StubExec } {
+        let ok1 = try { std.sys.Fs.make_dir_all("/mem/proc/42")?; true } catch { std.sys.IoError { .. } => false }
+        assert(ok1)
+        let cmdline = std.bytes.Bytes.new()
+        cmdline.push_str("codex")
+        cmdline.push_byte(0u8)
+        cmdline.push_str("-m")
+        cmdline.push_byte(0u8)
+        cmdline.push_str("gpt-5.2-pro")
+        cmdline.push_byte(0u8)
+        let ok2 = try { std.sys.Fs.write("/mem/proc/42/cmdline", std.bytes.Bytes.into_vec(move cmdline))?; true } catch { std.sys.IoError { .. } => false }
+        assert(ok2)
+        let found = find_agent("/mem/proc", 42i64)
+        assert(found is .Some(_))
+        if found is .Some(p) {
+            assert(p.agent == "codex")
+            assert(last_flag_value(p.argv, ["--model", "-m"]) == .Some("gpt-5.2-pro"))
+        }
+    }
+}

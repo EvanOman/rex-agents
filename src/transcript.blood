@@ -1,0 +1,652 @@
+namespace rex_agents
+
+
+@derive(Copy)
+pub enum EventKind {
+    User
+    Queued
+    Assistant
+    Model
+    Title
+    Recap
+}
+
+pub struct Event {
+    pub kind: EventKind
+    pub when_secs: i64
+    pub text: str
+}
+
+@derive(Copy)
+pub struct TokenCounts {
+    pub calls: i64
+    pub uncached_input: i64
+    pub cache_write: i64
+    pub cache_read: i64
+    pub output: i64
+    pub reasoning: i64
+}
+
+pub fn empty_tokens() -> TokenCounts {
+    TokenCounts { calls: 0i64, uncached_input: 0i64, cache_write: 0i64, cache_read: 0i64, output: 0i64, reasoning: 0i64 }
+}
+
+pub fn add_tokens(mut dst: TokenCounts, src: TokenCounts) {
+    dst.calls += src.calls
+    dst.uncached_input += src.uncached_input
+    dst.cache_write += src.cache_write
+    dst.cache_read += src.cache_read
+    dst.output += src.output
+    dst.reasoning += src.reasoning
+}
+
+pub fn total_tokens(t: TokenCounts) -> i64 {
+    t.uncached_input + t.cache_write + t.cache_read + t.output
+}
+
+/// Estimated relative quota weight (distinct from raw measured tokens):
+/// output=5x, cache_write=1.25x, uncached_input=1x, cache_read=0.1x.
+pub fn estimated_weight(t: TokenCounts) -> f64 {
+    t.uncached_input.to_f64() + 1.25 * t.cache_write.to_f64() + 0.1 * t.cache_read.to_f64() + 5.0 * t.output.to_f64()
+}
+
+pub fn tokens_json(t: TokenCounts) -> str {
+    "{\"calls\":${t.calls},\"uncached_input_tokens\":${t.uncached_input},\"cache_write_tokens\":${t.cache_write},\"cache_read_tokens\":${t.cache_read},\"output_tokens\":${t.output},\"reasoning_tokens\":${t.reasoning},\"total_tokens\":${total_tokens(t)}}"
+}
+
+/// Read the tail of a file (at most `tail_bytes` bytes; 0 reads the entire file).
+pub fn read_tail_text(path: str, tail_bytes: u64) -> Option<str> needs { std.sys.Fs } {
+    if tail_bytes == 0u64 {
+        return try { .Some(std.sys.Fs.read_text(path)?) } catch {
+            std.sys.IoError { .. } => .None,
+            std.Malformed { .. } => .None,
+        }
+    }
+    let fd = try { std.sys.Fs.open(path, .Read)? } catch { std.sys.IoError { .. } => return .None }
+    let sz = try { std.sys.Fs.size(fd)? } catch {
+        std.sys.IoError { .. } => {
+            let _ = try { std.sys.Fs.close(move fd)?; true } catch { std.sys.IoError { .. } => false }
+            return .None
+        },
+    }
+    let start: u64 = if sz > tail_bytes { sz - tail_bytes } else { 0u64 }
+    let want: u64 = sz - start
+    let buf = std.bytes.Bytes.with_capacity(want)
+    let off = start
+    while off < sz {
+        let got = try { std.sys.Fs.read_at(fd, off, sz - off, mut buf)? } catch { std.sys.IoError { .. } => break }
+        if got == 0u64 { break }
+        off += got
+    }
+    let close_ok = try {
+        std.sys.Fs.close(move fd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !close_ok && buf.is_empty() { return .None }
+    // Skip any leading partial UTF-8 sequence / line when sliced mid-file.
+    let bytes = buf.view_of()
+    let cut: u64 = 0u64
+    if start > 0u64 {
+        for i in 0u64..bytes.len() {
+            if bytes[i] == '\n' {
+                cut = i + 1u64
+                break
+            }
+        }
+    }
+    let sliced = bytes[cut..bytes.len()]
+    try { .Some(std.text.from_utf8_slice(sliced)?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn content_text(c: std.json.Cursor) -> str {
+    let as_opt: Option<str> = try { .Some(c.as_str()?) } catch { std.json.Bad { .. } => .None }
+    if as_opt is .Some(as_s) {
+        if !as_s.is_empty() { return as_s }
+    }
+    let parts: Vec<str> = []
+    let it = c
+    loop {
+        let next = try { it.next_elem()? } catch { std.json.Bad { .. } => break }
+        let .Some(el) = next else { break }
+        if cur_str(el, "text") is .Some(t) {
+            if !t.is_empty() { parts.push(t) }
+        }
+    }
+    std.text.join(parts, "\n")
+}
+
+pub fn transcript_events(harness: str, data: str) -> Vec<Event> {
+    let out: Vec<Event> = []
+    let lines = data.lines()
+    for li in 0u64..lines.len() {
+        let line = lines[li]
+        if !line.starts_with("{") { continue }
+        let row = std.json.Cursor.new(std.bytes.of_str(line))
+        let kind = cur_str_or(row, "type", "")
+        if kind.is_empty() { continue }
+
+        if harness == "claude" {
+            let when = parse_rfc3339_secs(cur_str_or(row, "timestamp", ""))
+            if kind == "user" && !cur_bool(row, "isMeta") && !cur_bool(row, "isSidechain") {
+                if cur_field(row, "message") is .Some(m) {
+                    if cur_field(m, "content") is .Some(mc) {
+                        out.push(Event { kind: .User, when_secs: when, text: content_text(mc) })
+                    }
+                }
+            } else if kind == "attachment" {
+                if cur_field(row, "attachment") is .Some(att) {
+                    if cur_str_or(att, "type", "") == "queued_command" {
+                        if cur_field(att, "prompt") is .Some(pc) {
+                            out.push(Event { kind: .User, when_secs: when, text: content_text(pc) })
+                        }
+                    }
+                }
+            } else if kind == "queue-operation" && cur_str_or(row, "operation", "") == "enqueue" {
+                if cur_field(row, "content") is .Some(cc) {
+                    out.push(Event { kind: .Queued, when_secs: when, text: content_text(cc) })
+                }
+            } else if kind == "assistant" && !cur_bool(row, "isSidechain") {
+                if cur_field(row, "message") is .Some(m) {
+                    let mod_name = cur_str_or(m, "model", "")
+                    if !mod_name.is_empty() { out.push(Event { kind: .Model, when_secs: when, text: mod_name }) }
+                    if cur_field(m, "content") is .Some(mc) {
+                        out.push(Event { kind: .Assistant, when_secs: when, text: content_text(mc) })
+                    }
+                }
+            } else if kind == "ai-title" {
+                out.push(Event { kind: .Title, when_secs: when, text: cur_str_or(row, "aiTitle", "") })
+            } else if kind == "system" && cur_str_or(row, "subtype", "") == "away_summary" {
+                if cur_field(row, "content") is .Some(cc) {
+                    out.push(Event { kind: .Recap, when_secs: when, text: content_text(cc) })
+                }
+            }
+        } else if harness == "agy" {
+            let when = parse_rfc3339_secs(cur_str_or(row, "created_at", ""))
+            let text = cur_str_or(row, "content", "")
+            if kind == "USER_INPUT" && cur_str_or(row, "source", "") == "USER_EXPLICIT" {
+                let open_tag = "<USER_REQUEST>"
+                let close_tag = "</USER_REQUEST>"
+                let extracted = try {
+                    let b = text.find(open_tag)? + open_tag.len()
+                    let e = text.find_from(close_tag, b)?
+                    text[b..e].trim()
+                } catch {
+                    NotFound { .. } => text,
+                }
+                out.push(Event { kind: .User, when_secs: when, text: extracted })
+            } else if kind == "PLANNER_RESPONSE" {
+                let mod_name = cur_str_or(row, "model", "")
+                if !mod_name.is_empty() { out.push(Event { kind: .Model, when_secs: when, text: mod_name }) }
+                if !text.is_empty() { out.push(Event { kind: .Assistant, when_secs: when, text }) }
+            }
+        } else {
+            // Codex
+            let when = parse_rfc3339_secs(cur_str_or(row, "timestamp", ""))
+            if cur_field(row, "payload") is .Some(pay) {
+                if kind == "turn_context" {
+                    let mod_name = cur_str_or(pay, "model", "")
+                    if !mod_name.is_empty() { out.push(Event { kind: .Model, when_secs: when, text: mod_name }) }
+                } else if kind == "response_item" && cur_str_or(pay, "type", "") == "message" {
+                    let role = cur_str_or(pay, "role", "")
+                    if role == "user" || role == "assistant" {
+                        if cur_field(pay, "content") is .Some(pc) {
+                            let ev_kind: EventKind = if role == "user" { .User } else { .Assistant }
+                            out.push(Event { kind: ev_kind, when_secs: when, text: content_text(pc) })
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Locate all Codex rollout JSONL files under `$HOME/.codex/sessions`.
+pub fn codex_rollouts(home: str) -> Vec<str> needs { std.sys.Fs } {
+    let level: Vec<str> = ["${home}/.codex/sessions"]
+    for _depth in 0u64..4u64 {
+        let below: Vec<str> = []
+        for i in 0u64..level.len() {
+            let entries = try { std.sys.Fs.list(level[i])? } catch { std.sys.IoError { .. } => continue }
+            for j in 0u64..entries.len() {
+                below.push("${level[i]}/${entries[j].name}")
+            }
+        }
+        level = move below
+    }
+    let out: Vec<str> = []
+    for i in 0u64..level.len() {
+        let p = level[i]
+        let base = basename(p)
+        if base.starts_with("rollout-") && base.ends_with(".jsonl") {
+            out.push(p.clone())
+        }
+    }
+    out
+}
+
+pub fn codex_rollouts_since(home: str, since_secs: i64) -> Vec<str> needs { std.sys.Fs } {
+    let all = codex_rollouts(home)
+    let out: Vec<str> = []
+    for i in 0u64..all.len() {
+        let st = try { std.sys.Fs.stat(all[i])? } catch { std.sys.IoError { .. } => continue }
+        let mtime_secs = st.modified.ns / 1000000000i64
+        if mtime_secs >= since_secs { out.push(all[i].clone()) }
+    }
+    out
+}
+
+/// List Codex terminal conversations begun in `cwd` since `since_secs`.
+pub fn codex_started_in(home: str, cwd: str, since_secs: i64) -> Vec<str> needs { std.sys.Fs } {
+    let rollouts = codex_rollouts_since(home, since_secs)
+    let out: Vec<str> = []
+    for i in 0u64..rollouts.len() {
+        let head = read_tail_text(rollouts[i], 0u64) ?? ""
+        let first = head.lines().get_cloned(0u64) ?? ""
+        if !first.starts_with("{") { continue }
+        let row = std.json.Cursor.new(std.bytes.of_str(first))
+        if cur_field(row, "payload") is .Some(meta) {
+            let orig = cur_str_or(meta, "originator", "")
+            let rcwd = cur_str_or(meta, "cwd", "")
+            let ts = parse_rfc3339_secs(cur_str_or(meta, "timestamp", ""))
+            let id = cur_str_or(meta, "id", "")
+            if orig == "codex-tui" && rcwd == cwd && ts >= since_secs && !id.is_empty() {
+                out.push(id)
+            }
+        }
+    }
+    out
+}
+
+pub fn history_path(
+    home: str,
+    harness: str,
+    conversation: str,
+    config_dir: Option<str>,
+    extra_claude_dirs: [str],
+) -> Option<str> needs { std.sys.Fs } {
+    if !is_uuid(conversation) { return .None }
+    let matches: Vec<str> = []
+    if harness == "agy" {
+        let p = "${home}/.gemini/antigravity-cli/brain/${conversation}/.system_generated/logs/transcript_full.jsonl"
+        let exists = try { std.sys.Fs.exists(p)? } catch { std.sys.IoError { .. } => false }
+        if exists { matches.push(p) }
+    } else if harness == "codex" {
+        let suffix = "${conversation}.jsonl"
+        let all = codex_rollouts(home)
+        for i in 0u64..all.len() {
+            if all[i].ends_with(suffix) { matches.push(all[i].clone()) }
+        }
+    } else {
+        let roots: Vec<str> = match config_dir {
+            .Some(cd) => [cd.clone()],
+            .None => {
+                let rs: Vec<str> = ["${home}/.claude"]
+                for i in 0u64..extra_claude_dirs.len() {
+                    rs.push(extra_claude_dirs[i].clone())
+                }
+                rs
+            },
+        }
+        for ri in 0u64..roots.len() {
+            let proj_root = "${roots[ri]}/projects"
+            let projects = try { std.sys.Fs.list(proj_root)? } catch { std.sys.IoError { .. } => continue }
+            for pi in 0u64..projects.len() {
+                let cand = "${proj_root}/${projects[pi].name}/${conversation}.jsonl"
+                let exists = try { std.sys.Fs.exists(cand)? } catch { std.sys.IoError { .. } => false }
+                if exists { matches.push(cand) }
+            }
+        }
+    }
+    if matches.len() == 1u64 { .Some(matches[0u64].clone()) } else { .None }
+}
+
+pub fn codex_title(home: str, conversation: str) -> Option<str> needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read_text("${home}/.codex/session_index.jsonl")? } catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    let found: Option<str> = .None
+    let lines = raw.lines()
+    for i in 0u64..lines.len() {
+        if !lines[i].contains(conversation) { continue }
+        let row = std.json.Cursor.new(std.bytes.of_str(lines[i]))
+        if cur_str_or(row, "id", "") == conversation {
+            if cur_str(row, "thread_name") is .Some(t) { found = .Some(t) }
+        }
+    }
+    found
+}
+
+pub fn prompt_history(home: str, harness: str, conversation: str, config_dir: Option<str>) -> Vec<str> needs { std.sys.Fs } {
+    let base = if harness == "agy" {
+        "${home}/.gemini/antigravity-cli"
+    } else if harness == "codex" {
+        "${home}/.codex"
+    } else {
+        config_dir ?? "${home}/.claude"
+    }
+    let id_key = if harness == "agy" { "conversationId" } else if harness == "codex" { "session_id" } else { "sessionId" }
+    let text_key = if harness == "codex" { "text" } else { "display" }
+    let raw = try { std.sys.Fs.read_text("${base}/history.jsonl")? } catch {
+        std.sys.IoError { .. } => return [],
+        std.Malformed { .. } => return [],
+    }
+    let out: Vec<str> = []
+    let lines = raw.lines()
+    for i in 0u64..lines.len() {
+        if !lines[i].contains(conversation) { continue }
+        let row = std.json.Cursor.new(std.bytes.of_str(lines[i]))
+        if cur_str_or(row, id_key, "") == conversation {
+            let txt = cur_str_or(row, text_key, "")
+            if !txt.is_empty() { out.push(txt) }
+        }
+    }
+    out
+}
+
+/// True for a word that looks like an API key or bearer token instead of ordinary text.
+priv fn looks_secret(word: str) -> bool {
+    let prefixes: Vec<str> = ["sk-", "pk_", "sk_", "rk_", "ghp_", "gho_", "github_pat_", "glpat-", "xox", "AKIA", "AIza", "eyJ", "ya29."]
+    for i in 0u64..prefixes.len() {
+        if word.starts_with(prefixes[i]) && word.len() >= 12u64 { return true }
+    }
+    let run: u64 = 0u64
+    let has_digit = false
+    let has_alpha = false
+    for i in 0u64..word.len() {
+        let b = word.byte(i)
+        let is_d = b >= '0' && b <= '9'
+        let is_a = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+        if !is_d && !is_a && b != '_' && b != '+' {
+            run = 0u64
+            has_digit = false
+            has_alpha = false
+        } else {
+            if is_d { has_digit = true }
+            if is_a { has_alpha = true }
+            run += 1u64
+            if run >= 20u64 && has_digit && has_alpha { return true }
+        }
+    }
+    false
+}
+
+/// Sanitize a title/recap to one line, stripping links, email addresses, control chars, and secret-like tokens.
+pub fn redact(text: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(text.len())
+    for i in 0u64..text.len() {
+        let b = text.byte(i)
+        if b == '\n' || b == '\r' || b == '\t' {
+            buf.push_byte(' ')
+        } else if b >= 32u8 && b != 127u8 {
+            buf.push_byte(b)
+        }
+    }
+    let clean = collapse_ws(bytes_to_str_opt(buf) ?? "")
+    if clean.is_empty() { return "" }
+    let words = clean.split(" ")
+    let out: Vec<str> = []
+    let value_follows = false
+    let secret_names: Vec<str> = ["password", "passwd", "passphrase", "secret", "token", "api_key", "apikey", "key", "bearer"]
+
+    for i in 0u64..words.len() {
+        let w = words[i]
+        let lower = ascii_lower(w)
+        let assigned: Option<u64> = for k in 0u64..lower.len() {
+            let b = lower.byte(k)
+            if b == ':' || b == '=' { break .Some(k) }
+        } else { .None }
+        let names_secret = match assigned {
+            .Some(pos) => {
+                let lhs = lower[0u64..pos]
+                for sn in 0u64..secret_names.len() {
+                    if lhs.ends_with(secret_names[sn]) { break true }
+                } else { false }
+            },
+            .None => false,
+        }
+        let has_rhs = match assigned {
+            .Some(pos) => pos + 1u64 < lower.len(),
+            .None => false,
+        }
+        let hidden = value_follows || looks_secret(w) || (names_secret && has_rhs)
+        value_follows = (names_secret && !has_rhs) || lower == "bearer"
+
+        if hidden {
+            out.push("[redacted]")
+        } else if w.contains("://") {
+            out.push("[link]")
+        } else if w.contains("@") && w.contains(".") {
+            out.push("[address]")
+        } else {
+            out.push(w.clone())
+        }
+    }
+    std.text.join(out, " ")
+}
+
+pub fn task_line(text: str) -> str {
+    let out = redact(text)
+    if out.len() > 20u64 {
+        let cut = try { out.find_from(". ", 20u64)? } catch { NotFound { .. } => out.len() }
+        if cut < out.len() { out = out[0u64..cut].clone() }
+    }
+    if out.ends_with(".") { out = out[0u64..(out.len() - 1u64)].clone() }
+    clip_chars(out, 120u64)
+}
+
+pub struct UsageScan {
+    pub metering: str          // "measured" | "unattributed"
+    pub metering_reason: str
+    pub window_tokens: TokenCounts
+    pub last_1h_tokens: TokenCounts
+}
+
+@derive(Copy)
+priv struct ClaudeRow {
+    ts: i64
+    uncached_in: i64
+    cache_wr: i64
+    cache_rd: i64
+    out_tok: i64
+    reas_tok: i64
+}
+
+@derive(Copy)
+priv struct FallbackRow {
+    ts: i64
+    uncached_in: i64
+    cache_wr: i64
+    cache_rd: i64
+    out_tok: i64
+    reas_tok: i64
+}
+
+pub fn scan_token_usage(
+    harness: str,
+    transcript_path: Option<str>,
+    now_ts: i64,
+    window_secs: i64,
+) -> UsageScan needs { std.sys.Fs } {
+    let .Some(tp) = transcript_path else {
+        return UsageScan {
+            metering: "unattributed",
+            metering_reason: "conversation_id_unavailable",
+            window_tokens: empty_tokens(),
+            last_1h_tokens: empty_tokens(),
+        }
+    }
+    let source = tp.clone()
+    let reason = "transcript_full"
+    if harness == "agy" && tp.ends_with("/transcript_full.jsonl") {
+        let compact = "${tp[0u64..(tp.len() - 21u64)]}transcript.jsonl"
+        let has_compact = try { std.sys.Fs.exists(compact)? } catch { std.sys.IoError { .. } => false }
+        if has_compact {
+            source = compact
+            reason = "transcript_compact"
+        }
+    } else if harness == "codex" {
+        reason = "rollout_token_usage_record"
+    } else if harness == "claude" {
+        reason = "claude_assistant_usage"
+    }
+
+    let raw = try {
+        std.sys.Fs.read_text(source)?
+    } catch {
+        std.sys.IoError { .. } => {
+            return UsageScan {
+                metering: "unattributed",
+                metering_reason: "transcript_missing",
+                window_tokens: empty_tokens(),
+                last_1h_tokens: empty_tokens(),
+            }
+        },
+        std.Malformed { .. } => {
+            return UsageScan {
+                metering: "unattributed",
+                metering_reason: "transcript_unreadable",
+                window_tokens: empty_tokens(),
+                last_1h_tokens: empty_tokens(),
+            }
+        },
+    }
+
+    let win = empty_tokens()
+    let one_h = empty_tokens()
+    let cutoff = if window_secs > 0i64 { now_ts - window_secs } else { 0i64 }
+    let cutoff_1h = now_ts - 3600i64
+
+    let lines = raw.lines()
+    if harness == "agy" {
+        for li in 0u64..lines.len() {
+            let line = lines[li]
+            if !line.starts_with("{") || !line.contains("\"PLANNER_RESPONSE\"") { continue }
+            let row = std.json.Cursor.new(std.bytes.of_str(line))
+            if cur_str_or(row, "type", "") != "PLANNER_RESPONSE" { continue }
+            let ts = parse_rfc3339_secs(cur_str_or(row, "created_at", ""))
+            let unc = std.num.max(0i64, cur_i64(row, "input_tokens") ?? 0i64)
+            let crd = std.num.max(0i64, cur_i64(row, "cache_read_tokens") ?? 0i64)
+            let out_t = std.num.max(0i64, cur_i64(row, "output_tokens") ?? 0i64)
+            let sample = TokenCounts { calls: 1i64, uncached_input: unc, cache_write: 0i64, cache_read: crd, output: out_t, reasoning: 0i64 }
+            if window_secs <= 0i64 || (ts > 0i64 && ts >= cutoff) { add_tokens(mut win, sample) }
+            if ts > 0i64 && ts >= cutoff_1h { add_tokens(mut one_h, sample) }
+        }
+    } else if harness == "codex" {
+        let saw_tur = false
+        let fallbacks: Vec<FallbackRow> = []
+        let last_cum: i64 = -1i64
+        for li in 0u64..lines.len() {
+            let line = lines[li]
+            if !line.starts_with("{") { continue }
+            if line.contains("\"token_usage_record\"") {
+                let row = std.json.Cursor.new(std.bytes.of_str(line))
+                if cur_str_or(row, "type", "") != "token_usage_record" { continue }
+                saw_tur = true
+                let ts = parse_rfc3339_secs(cur_str_or(row, "timestamp", ""))
+                let .Some(pay) = cur_field(row, "payload") else { continue }
+                let .Some(u) = cur_field(pay, "usage") else { continue }
+                let raw_in = std.num.max(0i64, cur_i64(u, "input_tokens") ?? 0i64)
+                let crd = std.num.max(0i64, cur_i64(u, "cached_input_tokens") ?? 0i64)
+                let cwr = std.num.max(0i64, cur_i64(u, "cache_write_input_tokens") ?? 0i64)
+                let unc = std.num.max(0i64, raw_in - crd - cwr)
+                let out_t = std.num.max(0i64, cur_i64(u, "output_tokens") ?? 0i64)
+                let reas = std.num.max(0i64, cur_i64(u, "reasoning_output_tokens") ?? 0i64)
+                let sample = TokenCounts { calls: 1i64, uncached_input: unc, cache_write: cwr, cache_read: crd, output: out_t, reasoning: reas }
+                if window_secs <= 0i64 || (ts > 0i64 && ts >= cutoff) { add_tokens(mut win, sample) }
+                if ts > 0i64 && ts >= cutoff_1h { add_tokens(mut one_h, sample) }
+            } else if !saw_tur && line.contains("\"token_count\"") {
+                let row = std.json.Cursor.new(std.bytes.of_str(line))
+                if cur_str_or(row, "type", "") != "event_msg" { continue }
+                let .Some(pay) = cur_field(row, "payload") else { continue }
+                if cur_str_or(pay, "type", "") != "token_count" { continue }
+                let .Some(info) = cur_field(pay, "info") else { continue }
+                let .Some(tot) = cur_field(info, "total_token_usage") else { continue }
+                let .Some(last) = cur_field(info, "last_token_usage") else { continue }
+                let cum = cur_i64(tot, "total_tokens") ?? 0i64
+                if cum <= last_cum { continue }
+                last_cum = cum
+                let ts = parse_rfc3339_secs(cur_str_or(row, "timestamp", ""))
+                let raw_in = std.num.max(0i64, cur_i64(last, "input_tokens") ?? 0i64)
+                let crd = std.num.max(0i64, cur_i64(last, "cached_input_tokens") ?? 0i64)
+                let cwr = std.num.max(0i64, cur_i64(last, "cache_write_input_tokens") ?? 0i64)
+                fallbacks.push(FallbackRow {
+                    ts,
+                    uncached_in: std.num.max(0i64, raw_in - crd - cwr),
+                    cache_wr: cwr,
+                    cache_rd: crd,
+                    out_tok: std.num.max(0i64, cur_i64(last, "output_tokens") ?? 0i64),
+                    reas_tok: std.num.max(0i64, cur_i64(last, "reasoning_output_tokens") ?? 0i64),
+                })
+            }
+        }
+        if !saw_tur && !fallbacks.is_empty() {
+            reason = "rollout_token_count"
+            for i in 0u64..fallbacks.len() {
+                let f = fallbacks[i]
+                let sample = TokenCounts {
+                    calls: 1i64,
+                    uncached_input: f.uncached_in,
+                    cache_write: f.cache_wr,
+                    cache_read: f.cache_rd,
+                    output: f.out_tok,
+                    reasoning: f.reas_tok,
+                }
+                if window_secs <= 0i64 || (f.ts > 0i64 && f.ts >= cutoff) { add_tokens(mut win, sample) }
+                if f.ts > 0i64 && f.ts >= cutoff_1h { add_tokens(mut one_h, sample) }
+            }
+        }
+    } else {
+        // Claude: deduplicate streaming chunks by requestId (fallback message.id), keeping the last row.
+        let seen_idx: Map<str, u64> = Map.new()
+        let rows: Vec<ClaudeRow> = []
+        for li in 0u64..lines.len() {
+            let line = lines[li]
+            if !line.starts_with("{") || !line.contains("\"assistant\"") || !line.contains("\"usage\"") { continue }
+            let row = std.json.Cursor.new(std.bytes.of_str(line))
+            if cur_str_or(row, "type", "") != "assistant" { continue }
+            let .Some(msg) = cur_field(row, "message") else { continue }
+            let .Some(u) = cur_field(msg, "usage") else { continue }
+            let dedup = cur_str_or(row, "requestId", "")
+            if dedup.is_empty() { dedup = cur_str_or(msg, "id", "") }
+            let reas: i64 = match cur_field(u, "output_tokens_details") {
+                .Some(det) => std.num.max(0i64, cur_i64(det, "thinking_tokens") ?? 0i64),
+                .None => 0i64,
+            }
+            let cr = ClaudeRow {
+                ts: parse_rfc3339_secs(cur_str_or(row, "timestamp", "")),
+                uncached_in: std.num.max(0i64, cur_i64(u, "input_tokens") ?? 0i64),
+                cache_wr: std.num.max(0i64, cur_i64(u, "cache_creation_input_tokens") ?? 0i64),
+                cache_rd: std.num.max(0i64, cur_i64(u, "cache_read_input_tokens") ?? 0i64),
+                out_tok: std.num.max(0i64, cur_i64(u, "output_tokens") ?? 0i64),
+                reas_tok: reas,
+            }
+            if !dedup.is_empty() {
+                if seen_idx.lookup(dedup) is .Some(idx) {
+                    rows[idx] = cr
+                    continue
+                }
+                seen_idx.insert(dedup, rows.len())
+            }
+            rows.push(cr)
+        }
+        for i in 0u64..rows.len() {
+            let cr = rows[i]
+            let sample = TokenCounts {
+                calls: 1i64,
+                uncached_input: cr.uncached_in,
+                cache_write: cr.cache_wr,
+                cache_read: cr.cache_rd,
+                output: cr.out_tok,
+                reasoning: cr.reas_tok,
+            }
+            if window_secs <= 0i64 || (cr.ts > 0i64 && cr.ts >= cutoff) { add_tokens(mut win, sample) }
+            if cr.ts > 0i64 && cr.ts >= cutoff_1h { add_tokens(mut one_h, sample) }
+        }
+    }
+
+    UsageScan { metering: "measured", metering_reason: reason, window_tokens: win, last_1h_tokens: one_h }
+}

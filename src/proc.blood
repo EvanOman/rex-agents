@@ -1,0 +1,298 @@
+namespace rex_agents
+
+
+pub struct ProcessInfo {
+    pub pid: i64
+    pub argv: Vec<str>
+    pub agent: str
+}
+
+pub struct Placement {
+    pub panes: Vec<str>
+    pub unplaced: Vec<str>
+}
+
+/// Split NUL-delimited `/proc` bytes lossily into UTF-8 strings (non-UTF-8 chunks skipped safely).
+priv fn split_nul_lossy(raw: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0u64
+    for i in 0u64..raw.len() {
+        if raw[i] == 0u8 {
+            if i > start {
+                if slice_to_str_opt(raw[start..i]) is .Some(part) {
+                    if !part.is_empty() { out.push(part) }
+                }
+            }
+            start = i + 1u64
+        }
+    }
+    if raw.len() > start {
+        if slice_to_str_opt(raw[start..raw.len()]) is .Some(part) {
+            if !part.is_empty() { out.push(part) }
+        }
+    }
+    out
+}
+
+pub fn proc_argv(proc_root: str, pid: i64) -> Vec<str> needs { std.sys.Fs } {
+    let raw = try {
+        std.sys.Fs.read("${proc_root}/${pid}/cmdline")?
+    } catch {
+        std.sys.IoError { .. } => return [],
+    }
+    split_nul_lossy(raw)
+}
+
+pub fn proc_children(proc_root: str, pid: i64) -> Vec<i64> needs { std.sys.Fs } {
+    let out: Vec<i64> = []
+    let tasks = try {
+        std.sys.Fs.list("${proc_root}/${pid}/task")?
+    } catch {
+        std.sys.IoError { .. } => return out,
+    }
+    for i in 0u64..tasks.len() {
+        let raw = try {
+            std.sys.Fs.read_text("${proc_root}/${pid}/task/${tasks[i].name}/children")?
+        } catch {
+            std.sys.IoError { .. } => continue,
+            std.Malformed { .. } => continue,
+        }
+        let words = raw.trim().split(" ")
+        for wi in 0u64..words.len() {
+            let w = words[wi].trim()
+            if w.is_empty() { continue }
+            let parsed = try { std.num.parse_i64(w)? } catch {
+                std.Malformed { .. } => continue,
+                std.Overflow { .. } => continue,
+            }
+            if parsed > 0i64 { out.push(parsed) }
+        }
+    }
+    out
+}
+
+/// Read one named non-secret environment variable from `/proc/PID/environ`.
+pub fn proc_env(proc_root: str, pid: i64, name: str) -> Option<str> needs { std.sys.Fs } {
+    let raw = try {
+        std.sys.Fs.read("${proc_root}/${pid}/environ")?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let prefix = "${name}="
+    let entries = split_nul_lossy(raw)
+    for i in 0u64..entries.len() {
+        if entries[i].starts_with(prefix) {
+            return .Some(entries[i][prefix.len()..entries[i].len()].clone())
+        }
+    }
+    .None
+}
+
+pub fn proc_cwd(proc_root: str, pid: i64) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_link("${proc_root}/${pid}/cwd")?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+/// Return a field of `/proc/PID/stat`, 0-indexed starting after the `(comm) ` section.
+pub fn proc_stat_field(proc_root: str, pid: i64, field: u64) -> Option<str> needs { std.sys.Fs } {
+    let raw = try {
+        std.sys.Fs.read_text("${proc_root}/${pid}/stat")?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    let last_paren: Option<u64> = .None
+    if raw.len() >= 2u64 {
+        for i in 0u64..(raw.len() - 1u64) {
+            if raw.byte(i) == ')' && raw.byte(i + 1u64) == ' ' {
+                last_paren = .Some(i)
+            }
+        }
+    }
+    let .Some(end_pos) = last_paren else { return .None }
+    let tail = raw[(end_pos + 2u64)..raw.len()].trim()
+    let parts = tail.split(" ")
+    if field < parts.len() { .Some(parts[field].clone()) } else { .None }
+}
+
+pub fn proc_tty(proc_root: str, pid: i64) -> Option<str> needs { std.sys.Fs } {
+    proc_stat_field(proc_root, pid, 4u64)
+}
+
+pub fn proc_start_ticks(proc_root: str, pid: i64) -> Option<str> needs { std.sys.Fs } {
+    proc_stat_field(proc_root, pid, 19u64)
+}
+
+pub fn proc_started_at(proc_root: str, pid: i64) -> Option<f64> needs { std.sys.Fs } {
+    let .Some(ticks_s) = proc_start_ticks(proc_root, pid) else { return .None }
+    let stat_text = try {
+        std.sys.Fs.read_text("${proc_root}/stat")?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    let btime: Option<f64> = .None
+    let lines = stat_text.lines()
+    for i in 0u64..lines.len() {
+        if lines[i].starts_with("btime ") {
+            let val = lines[i][6u64..lines[i].len()].trim()
+            btime = try { .Some(std.num.parse_f64(val)?) } catch { std.Malformed { .. } => .None }
+            break
+        }
+    }
+    let .Some(bt) = btime else { return .None }
+    let ticks = try { std.num.parse_f64(ticks_s)? } catch { std.Malformed { .. } => return .None }
+    // Linux USER_HZ is 100 ticks/sec across x86_64 and arm64.
+    .Some(bt + ticks / 100.0)
+}
+
+/// Return the conversation UUID whose presence lock an `agy` process holds open.
+pub fn proc_presence_id(proc_root: str, pid: i64) -> Option<str> needs { std.sys.Fs } {
+    let fds = try {
+        std.sys.Fs.list("${proc_root}/${pid}/fd")?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let ids: Set<str> = Set.new()
+    for i in 0u64..fds.len() {
+        let link = try {
+            std.sys.Fs.read_link("${proc_root}/${pid}/fd/${fds[i].name}")?
+        } catch {
+            std.sys.IoError { .. } => continue,
+        }
+        if link.contains("/presence/") && link.ends_with(".lock") {
+            let base = basename(link)
+            let stem = base[0u64..(base.len() - 5u64)].clone()
+            if is_uuid(stem) { ids.insert(move stem) }
+        }
+    }
+    if ids.len() == 1u64 { .Some(ids.items_view()[0u64].clone()) } else { .None }
+}
+
+pub fn agent_name(argv: [str]) -> Option<str> {
+    if argv.is_empty() { return .None }
+    let first = basename(argv[0u64])
+    let idx: u64 = if first == "node" || first == "nodejs" || first == "bun" { 1u64 } else { 0u64 }
+    if idx >= argv.len() { return .None }
+    let name = basename(argv[idx])
+    if is_known_harness(name) { .Some(name) } else { .None }
+}
+
+/// Find the nearest coding-agent process at or below `pid` (launchers may wrap the real binary).
+pub fn find_agent(proc_root: str, pid: i64) -> Option<ProcessInfo> needs { std.sys.Fs } {
+    let level: Vec<i64> = [pid]
+    for _depth in 0u64..5u64 {
+        let below: Vec<i64> = []
+        for i in 0u64..level.len() {
+            let cand = level[i]
+            let args = proc_argv(proc_root, cand)
+            if agent_name(args) is .Some(name) {
+                return .Some(ProcessInfo { pid: cand, argv: move args, agent: name })
+            }
+        }
+        for i in 0u64..level.len() {
+            let kids = proc_children(proc_root, level[i])
+            for k in 0u64..kids.len() {
+                below.push(kids[k])
+            }
+        }
+        level = move below
+        if level.is_empty() { break }
+    }
+    .None
+}
+
+/// Match local agent processes to Rex panes via shared controlling terminal.
+pub fn place_agents(proc_root: str) -> Placement needs { std.sys.Fs } {
+    let entries = try {
+        std.sys.Fs.list(proc_root)?
+    } catch {
+        std.sys.IoError { .. } => return Placement { panes: [], unplaced: [] },
+    }
+    let blocks_by_tty: Map<str, Vec<str>> = Map.new()
+    let agent_ttys: Vec<str> = []
+    let agent_keys: Vec<str> = []
+
+    for i in 0u64..entries.len() {
+        let pid = try { std.num.parse_i64(entries[i].name)? } catch {
+            std.Malformed { .. } => continue,
+            std.Overflow { .. } => continue,
+        }
+        if pid <= 0i64 { continue }
+        let tty = proc_tty(proc_root, pid) ?? ""
+        if tty.is_empty() || tty == "0" { continue }
+        if proc_env(proc_root, pid, "REX_BLOCK") is .Some(blk) {
+            if !blk.is_empty() {
+                let existing = blocks_by_tty.lookup(tty) ?? []
+                if !existing.contains(blk) { existing.push(blk) }
+                blocks_by_tty.insert(tty.clone(), move existing)
+            }
+        }
+        if agent_name(proc_argv(proc_root, pid)) is .Some(_) {
+            let ticks = proc_start_ticks(proc_root, pid) ?? ""
+            agent_ttys.push(tty)
+            agent_keys.push("${pid}:${ticks}")
+        }
+    }
+
+    let panes_set: Set<str> = Set.new()
+    let unplaced_set: Set<str> = Set.new()
+    for i in 0u64..agent_ttys.len() {
+        match blocks_by_tty.lookup(agent_ttys[i]) {
+            .Some(blks) => {
+                for j in 0u64..blks.len() {
+                    panes_set.insert(blks[j].clone())
+                }
+            },
+            .None => {
+                unplaced_set.insert(agent_keys[i].clone())
+            },
+        }
+    }
+
+    let panes: Vec<str> = []
+    for p in panes_set.items_view() { panes.push(p.clone()) }
+    let unplaced: Vec<str> = []
+    for u in unplaced_set.items_view() { unplaced.push(u.clone()) }
+    Placement { panes: move panes, unplaced: move unplaced }
+}
+
+pub fn flag_value(argv: [str], names: [str]) -> Option<str> {
+    for i in 0u64..argv.len() {
+        let arg = argv[i]
+        for j in 0u64..names.len() {
+            let name = names[j]
+            if arg == name && i + 1u64 < argv.len() {
+                return .Some(argv[i + 1u64].clone())
+            }
+            let eq = "${name}="
+            if arg.starts_with(eq) {
+                return .Some(arg[eq.len()..arg.len()].clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Last-flag-wins lookup (matching CLI flag semantics when aliases prepend a default `--model`).
+pub fn last_flag_value(argv: [str], names: [str]) -> Option<str> {
+    let found: Option<str> = .None
+    for i in 0u64..argv.len() {
+        let arg = argv[i]
+        for j in 0u64..names.len() {
+            let name = names[j]
+            if arg == name && i + 1u64 < argv.len() {
+                found = .Some(argv[i + 1u64].clone())
+            } else {
+                let eq = "${name}="
+                if arg.starts_with(eq) {
+                    found = .Some(arg[eq.len()..arg.len()].clone())
+                }
+            }
+        }
+    }
+    found
+}

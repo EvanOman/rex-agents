@@ -1,0 +1,932 @@
+namespace rex_agents
+
+
+pub fn parse_window_seconds(name: str) -> Option<i64> {
+    let lower = ascii_lower(name.trim())
+    if lower == "5h" || lower == "5hr" || lower == "five_hour" || lower == "five-hour" { return .Some(18000i64) }
+    if lower == "weekly" || lower == "week" || lower == "7d" || lower == "seven_day" || lower == "seven-day" { return .Some(604800i64) }
+    if lower == "24h" || lower == "1d" || lower == "daily" || lower == "day" { return .Some(86400i64) }
+    if lower == "1h" || lower == "1hr" || lower == "hour" { return .Some(3600i64) }
+    if lower.len() >= 2u64 {
+        let trimmed = if lower.ends_with("hr") { lower[0u64..(lower.len() - 1u64)].clone() } else { lower }
+        let unit = trimmed.byte(trimmed.len() - 1u64)
+        let num_s = trimmed[0u64..(trimmed.len() - 1u64)]
+        let n = try { std.num.parse_i64(num_s)? } catch {
+            std.Malformed { .. } => return .None,
+            std.Overflow { .. } => return .None,
+        }
+        if n > 0i64 {
+            if unit == 'm' { return .Some(n * 60i64) }
+            if unit == 'h' { return .Some(n * 3600i64) }
+            if unit == 'd' { return .Some(n * 86400i64) }
+        }
+    }
+    .None
+}
+
+pub struct WindowEval {
+    pub window: str
+    pub label: str
+    pub group: str
+    pub used_pct: f64
+    pub remaining_pct: f64
+    pub window_seconds: Option<i64>
+    pub resets_at: Option<str>
+    pub resets_in_seconds: Option<i64>
+    pub resets_in: Option<str>
+    pub expired: bool
+    pub usable: bool
+    pub elapsed_pct: Option<f64>
+    pub pace_delta_pct: Option<f64>
+    pub pace_ratio: Option<f64>
+    pub sustainable_rate: Option<f64>
+    pub trend: str
+    pub recent_burn_pct_per_hour: Option<f64>
+    pub projected_exhaustion_seconds: Option<i64>
+    pub projected_exhaustion_before_reset: bool
+}
+
+pub fn window_eval_json(w: WindowEval) -> str {
+    let grp = if w.group.is_empty() { "" } else { ",\"group\":${jstr(w.group)}" }
+    "{\"window\":${jstr(w.window)},\"label\":${jstr(w.label)},\"used_pct\":${fmt_f64_1(w.used_pct)},\"remaining_pct\":${fmt_f64_1(w.remaining_pct)},\"window_seconds\":${jopt_i64(w.window_seconds)},\"resets_at\":${jopt_str(w.resets_at)},\"resets_in_seconds\":${jopt_i64(w.resets_in_seconds)},\"resets_in\":${jopt_str(w.resets_in)},\"expired\":${jbool(w.expired)},\"elapsed_pct\":${jopt_f64_1(w.elapsed_pct)},\"pace_delta_pct\":${jopt_f64_1(w.pace_delta_pct)},\"pace_ratio\":${jopt_f64_2(w.pace_ratio)},\"sustainable_rate\":${jopt_f64_2(w.sustainable_rate)},\"trend\":${jstr(w.trend)},\"recent_burn_pct_per_hour\":${jopt_f64_2(w.recent_burn_pct_per_hour)},\"projected_exhaustion_seconds\":${jopt_i64(w.projected_exhaustion_seconds)},\"projected_exhaustion_before_reset\":${jbool(w.projected_exhaustion_before_reset)}${grp}}"
+}
+
+pub struct ProviderQuota {
+    pub harness: str
+    pub label: str
+    pub group: str
+    pub scope: str
+    pub status: str
+    pub telemetry_quality: str
+    pub binding_window: Option<str>
+    pub sustainable_rate: Option<f64>
+    pub pace_delta_pct: Option<f64>
+    pub trend: str
+    pub routing_score: f64
+    pub freshness_json: str
+    pub windows: Vec<WindowEval>
+    pub warnings: Vec<str>
+    pub receipt: str
+    pub available: bool
+    pub quota_exhausted: bool
+    pub burning_fast: bool
+    pub pressure_alert: bool
+}
+
+pub fn provider_quota_json(q: ProviderQuota) -> str {
+    let wrows: Vec<str> = []
+    for i in 0u64..q.windows.len() {
+        wrows.push(window_eval_json(q.windows[i]))
+    }
+    let grp: Option<str> = if q.group.is_empty() { .None } else { .Some(q.group.clone()) }
+    "{\"harness\":${jstr(q.harness)},\"label\":${jstr(q.label)},\"group\":${jopt_str(grp)},\"scope\":${jstr(q.scope)},\"status\":${jstr(q.status)},\"available\":${jbool(q.available)},\"telemetry_quality\":${jstr(q.telemetry_quality)},\"binding_window\":${jopt_str(q.binding_window)},\"sustainable_rate\":${jopt_f64_2(q.sustainable_rate)},\"pace_delta_pct\":${jopt_f64_1(q.pace_delta_pct)},\"trend\":${jstr(q.trend)},\"quota_exhausted\":${jbool(q.quota_exhausted)},\"burning_fast\":${jbool(q.burning_fast)},\"pressure_alert\":${jbool(q.pressure_alert)},\"routing_score\":${fmt_f64_2(q.routing_score)},\"freshness\":${q.freshness_json},\"windows\":${jraw_array(wrows)},\"warnings\":${jstr_array(q.warnings)},\"receipt\":${jstr(q.receipt)}}"
+}
+
+pub struct QuotaSnapshot {
+    pub ok: bool
+    pub error: str
+    pub raw_json: str
+}
+
+/// Invoke the configured pluggable quota provider command (if any). Never blocks or throws.
+pub fn fetch_quota_snapshot(quota_cmd: [str], live: bool) -> QuotaSnapshot needs { CmdExec } {
+    if quota_cmd.is_empty() {
+        return QuotaSnapshot { ok: false, error: "no quota_command configured", raw_json: "" }
+    }
+    let prog = quota_cmd[0u64]
+    let args: Vec<str> = []
+    for i in 1u64..quota_cmd.len() {
+        args.push(quota_cmd[i].clone())
+    }
+    if live && !args.contains("--live") {
+        args.push("--live")
+    }
+    let out = CmdExec.run_cmd(prog, args, .None, if live { 25000u64 } else { 10000u64 })
+    if out.timed_out {
+        return QuotaSnapshot { ok: false, error: "quota command timed out", raw_json: "" }
+    }
+    let trimmed = out.stdout.trim()
+    if !trimmed.starts_with("{") {
+        let first_err = out.stderr.trim().lines().get_cloned(0u64) ?? "invalid JSON from quota command"
+        let msg = if first_err.is_empty() { "quota command exited ${out.exit_code}" } else { first_err }
+        return QuotaSnapshot { ok: false, error: msg, raw_json: "" }
+    }
+    let root = std.json.Cursor.new(std.bytes.of_str(trimmed))
+    if cur_field(root, "services") is .None {
+        return QuotaSnapshot { ok: false, error: "quota JSON missing 'services' object", raw_json: "" }
+    }
+    QuotaSnapshot { ok: true, error: "", raw_json: trimmed }
+}
+
+pub struct HistorySample {
+    pub ts: i64
+    pub raw_line: str
+}
+
+/// Append a deduplicated snapshot sample to `<state_dir>/usage-history.jsonl` (48h ring) and return samples.
+pub fn sync_usage_history(state_dir: str, snap: QuotaSnapshot, now_ts: i64) -> Vec<HistorySample> needs { std.sys.Fs } {
+    let path = "${state_dir}/usage-history.jsonl"
+    let samples: Vec<HistorySample> = []
+    let existing = read_text_opt(path) ?? ""
+    let lines = existing.lines()
+    for i in 0u64..lines.len() {
+        let line = lines[i].trim()
+        if !line.starts_with("{") { continue }
+        let row = std.json.Cursor.new(std.bytes.of_str(line))
+        let ts = cur_i64(row, "ts") ?? 0i64
+        if ts > 0i64 && now_ts - ts <= 48i64 * 3600i64 {
+            samples.push(HistorySample { ts, raw_line: line })
+        }
+    }
+    if !snap.ok { return samples }
+
+    let root = std.json.Cursor.new(std.bytes.of_str(snap.raw_json))
+    let .Some(svcs) = cur_field(root, "services") else { return samples }
+    let newest_fetched: i64 = 0i64
+    let svc_parts: Vec<str> = []
+    let names: Vec<str> = ["agy", "codex", "claude"]
+
+    for ni in 0u64..names.len() {
+        let name = names[ni]
+        let .Some(svc) = cur_field(svcs, name) else { continue }
+        if cur_str_or(svc, "status", "") != "ok" { continue }
+        let fetched: i64 = match cur_field(svc, "freshness") {
+            .Some(fc) => parse_rfc3339_secs(cur_str_or(fc, "fetched_at", "")),
+            .None => 0i64,
+        }
+        if fetched <= 0i64 { continue }
+        if fetched > newest_fetched { newest_fetched = fetched }
+        let win_parts: Vec<str> = []
+        if cur_field(svc, "windows") is .Some(wc) {
+            let it = wc
+            loop {
+                let next = try { it.next_elem()? } catch { std.json.Bad { .. } => break }
+                let .Some(w) = next else { break }
+                if cur_bool(w, "expired") { continue }
+                let grp = cur_str_or(w, "group", "")
+                if name == "agy" && !grp.is_empty() && grp != "AGY (Gemini)" { continue }
+                let wid = cur_str_or(w, "window", "")
+                let used = cur_f64(w, "used_pct") ?? 0.0
+                let ra = cur_str(w, "resets_at")
+                win_parts.push("${jstr(wid)}:{\"used_pct\":${fmt_f64_1(used)},\"resets_at\":${jopt_str(ra)}}")
+            }
+        }
+        svc_parts.push("${jstr(name)}:{\"fetched_at\":${fetched},\"windows\":{${std.text.join(win_parts, ",")}}}")
+    }
+
+    let last_ts: i64 = if samples.is_empty() { 0i64 } else { samples[samples.len() - 1u64].ts }
+    if newest_fetched > last_ts + 5i64 && !svc_parts.is_empty() {
+        let new_line = "{\"ts\":${newest_fetched},\"services\":{${std.text.join(svc_parts, ",")}}}"
+        samples.push(HistorySample { ts: newest_fetched, raw_line: new_line })
+        let out_lines: Vec<str> = []
+        let start: u64 = if samples.len() > 2000u64 { samples.len() - 2000u64 } else { 0u64 }
+        for i in start..samples.len() {
+            out_lines.push(samples[i].raw_line.clone())
+        }
+        let body = "${std.text.join(out_lines, "\n")}\n"
+        let wrote_dir = try {
+            std.sys.Fs.make_dir_all(state_dir)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if wrote_dir {
+            let _ = try { std.sys.Fs.write(path, std.bytes.of_str(body))?; true } catch { std.sys.IoError { .. } => false }
+        }
+    }
+    samples
+}
+
+priv fn raw_cursor(c: std.json.Cursor, fallback: str) -> str {
+    let bytes = try { c.raw()? } catch { std.json.Bad { .. } => return fallback.clone() }
+    std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => fallback.clone() }
+}
+
+priv fn default_label(harness: str, group_pref: str) -> str {
+    if harness == "agy" {
+        return if group_pref.is_empty() { "AGY (Gemini)" } else { group_pref.clone() }
+    }
+    if harness == "codex" { return "Codex" }
+    if harness == "claude" { return "Claude Code" }
+    harness.clone()
+}
+
+pub fn evaluate_provider_quota(
+    harness_in: str,
+    group_pref: str,
+    profile: Option<str>,
+    snap: QuotaSnapshot,
+    history: [HistorySample],
+    now_ts: i64,
+) -> ProviderQuota {
+    let harness = harness_in.clone()
+    let label = default_label(harness, group_pref)
+    let group = if harness == "agy" { label.clone() } else { "" }
+
+    if harness == "claude" {
+        if profile is .Some(prof) {
+            if prof != "default" && prof != "personal" {
+                let scope = "untracked_${prof}_profile"
+                return ProviderQuota {
+                    harness,
+                    label: "Claude Code",
+                    group: "",
+                    scope,
+                    status: "untracked",
+                    telemetry_quality: "untracked",
+                    binding_window: .None,
+                    sustainable_rate: .None,
+                    pace_delta_pct: .None,
+                    trend: "unknown",
+                    routing_score: 0.5,
+                    freshness_json: "{}",
+                    windows: [],
+                    warnings: ["quota provider does not track non-default profile '${prof}'"],
+                    receipt: "Claude Code (${prof}): quota untracked",
+                    available: true,
+                    quota_exhausted: false,
+                    burning_fast: false,
+                    pressure_alert: false,
+                }
+            }
+        }
+    }
+
+    if !snap.ok {
+        let detail = if snap.error.is_empty() { "quota telemetry unavailable" } else { snap.error.clone() }
+        return ProviderQuota {
+            harness,
+            label: label.clone(),
+            group,
+            scope: "default",
+            status: "unavailable",
+            telemetry_quality: "missing",
+            binding_window: .None,
+            sustainable_rate: .None,
+            pace_delta_pct: .None,
+            trend: "unknown",
+            routing_score: 0.5,
+            freshness_json: "{}",
+            windows: [],
+            warnings: [detail.clone()],
+            receipt: "${label}: quota telemetry unavailable (${detail})",
+            available: true,
+            quota_exhausted: false,
+            burning_fast: false,
+            pressure_alert: false,
+        }
+    }
+
+    let root = std.json.Cursor.new(std.bytes.of_str(snap.raw_json))
+    let svcs = match cur_field(root, "services") {
+        .Some(c) => c,
+        .None => return ProviderQuota {
+            harness,
+            label: label.clone(),
+            group,
+            scope: "default",
+            status: "unavailable",
+            telemetry_quality: "missing",
+            binding_window: .None,
+            sustainable_rate: .None,
+            pace_delta_pct: .None,
+            trend: "unknown",
+            routing_score: 0.5,
+            freshness_json: "{}",
+            windows: [],
+            warnings: ["missing services in quota payload"],
+            receipt: "${label}: quota telemetry missing",
+            available: true,
+            quota_exhausted: false,
+            burning_fast: false,
+            pressure_alert: false,
+        },
+    }
+    let .Some(svc) = cur_field(svcs, harness) else {
+        return ProviderQuota {
+            harness: harness.clone(),
+            label: label.clone(),
+            group,
+            scope: "default",
+            status: "unavailable",
+            telemetry_quality: "missing",
+            binding_window: .None,
+            sustainable_rate: .None,
+            pace_delta_pct: .None,
+            trend: "unknown",
+            routing_score: 0.5,
+            freshness_json: "{}",
+            windows: [],
+            warnings: ["${harness} missing from quota output"],
+            receipt: "${label}: quota telemetry missing",
+            available: true,
+            quota_exhausted: false,
+            burning_fast: false,
+            pressure_alert: false,
+        }
+    }
+
+    let status = cur_str_or(svc, "status", "unavailable")
+    let fresh_json = match cur_field(svc, "freshness") {
+        .Some(fc) => raw_cursor(fc, "{}"),
+        .None => "{}",
+    }
+    let stale = match cur_field(svc, "freshness") {
+        .Some(fc) => cur_bool(fc, "stale"),
+        .None => false,
+    }
+    let last_error = match cur_field(svc, "freshness") {
+        .Some(fc) => cur_str_or(fc, "last_error", ""),
+        .None => "",
+    }
+    let age_secs: i64 = match cur_field(svc, "freshness") {
+        .Some(fc) => cur_i64(fc, "age_seconds") ?? -1i64,
+        .None => -1i64,
+    }
+    let fetched_ts: i64 = match cur_field(svc, "freshness") {
+        .Some(fc) => parse_rfc3339_secs(cur_str_or(fc, "fetched_at", "")),
+        .None => 0i64,
+    }
+
+    let warnings: Vec<str> = []
+    let available = true
+    if status == "not_installed" || status == "not_logged_in" {
+        return ProviderQuota {
+            harness,
+            label: label.clone(),
+            group,
+            scope: "default",
+            status: status.clone(),
+            telemetry_quality: "missing",
+            binding_window: .None,
+            sustainable_rate: .None,
+            pace_delta_pct: .None,
+            trend: status.clone(),
+            routing_score: -1.0,
+            freshness_json: fresh_json,
+            windows: [],
+            warnings: ["${label} is ${status}"],
+            receipt: "${label}: ${status}",
+            available: false,
+            quota_exhausted: false,
+            burning_fast: false,
+            pressure_alert: false,
+        }
+    }
+    if last_error == "auth" {
+        available = false
+        warnings.push("${label} authentication expired")
+    }
+    if status == "no_limits" {
+        let rec = "${label}: no limits reported"
+        if stale && age_secs >= 0i64 { rec.push(" [stale ${fmt_duration_short(age_secs)} ago]") }
+        return ProviderQuota {
+            harness,
+            label,
+            group,
+            scope: "default",
+            status,
+            telemetry_quality: if stale { "stale" } else { "no_limits" },
+            binding_window: .None,
+            sustainable_rate: .Some(10.0),
+            pace_delta_pct: .Some(0.0),
+            trend: "unlimited",
+            routing_score: if stale { 8.5 } else { 10.0 },
+            freshness_json: fresh_json,
+            windows: [],
+            warnings: move warnings,
+            receipt: rec,
+            available,
+            quota_exhausted: false,
+            burning_fast: false,
+            pressure_alert: false,
+        }
+    }
+    if status != "ok" {
+        let detail = if last_error.is_empty() { status.clone() } else { "${status}, ${last_error}" }
+        warnings.push("${label} telemetry ${detail}")
+        return ProviderQuota {
+            harness,
+            label: label.clone(),
+            group,
+            scope: "default",
+            status,
+            telemetry_quality: "missing",
+            binding_window: .None,
+            sustainable_rate: .None,
+            pace_delta_pct: .None,
+            trend: "unknown",
+            routing_score: if available { 0.5 } else { -1.0 },
+            freshness_json: fresh_json,
+            windows: [],
+            warnings: move warnings,
+            receipt: "${label}: quota telemetry ${detail}",
+            available,
+            quota_exhausted: false,
+            burning_fast: false,
+            pressure_alert: false,
+        }
+    }
+
+    // Collect raw JSON window objects matching the selected AGY model group (or all windows for codex/claude).
+    let raw_windows: Vec<str> = []
+    if harness == "agy" {
+        let wanted = ascii_lower(group)
+        if cur_field(svc, "groups") is .Some(gc) {
+            let git = gc
+            loop {
+                let next = try { git.next_elem()? } catch { std.json.Bad { .. } => break }
+                let .Some(g) = next else { break }
+                let gl = ascii_lower(cur_str_or(g, "label", ""))
+                let gn = ascii_lower(cur_str_or(g, "name", ""))
+                let matched = gl == wanted || gn == wanted ||
+                    (wanted.contains("gemini") && (gl.contains("gemini") || gn.contains("gemini"))) ||
+                    ((wanted.contains("claude") || wanted.contains("gpt")) && (gl.contains("claude") || gl.contains("gpt")))
+                if matched {
+                    let real_lbl = cur_str_or(g, "label", "")
+                    if !real_lbl.is_empty() {
+                        label = real_lbl.clone()
+                        group = real_lbl
+                    }
+                    if cur_field(g, "windows") is .Some(gwc) {
+                        let wit = gwc
+                        loop {
+                            let wn = try { wit.next_elem()? } catch { std.json.Bad { .. } => break }
+                            let .Some(w) = wn else { break }
+                            raw_windows.push(raw_cursor(w, "{}"))
+                        }
+                    }
+                    break
+                }
+            }
+        }
+    }
+    if raw_windows.is_empty() {
+        if cur_field(svc, "windows") is .Some(wc) {
+            let wit = wc
+            loop {
+                let wn = try { wit.next_elem()? } catch { std.json.Bad { .. } => break }
+                let .Some(w) = wn else { break }
+                let wg = cur_str_or(w, "group", "")
+                if harness == "agy" && !wg.is_empty() && ascii_lower(wg) != ascii_lower(group) { continue }
+                raw_windows.push(raw_cursor(w, "{}"))
+            }
+        }
+    }
+
+    let evals: Vec<WindowEval> = []
+    let any_expired = false
+    for wi in 0u64..raw_windows.len() {
+        let w = std.json.Cursor.new(std.bytes.of_str(raw_windows[wi]))
+        let win_id = cur_str_or(w, "window", "limit")
+        let win_lbl = cur_str_or(w, "label", win_id.clone())
+        let win_grp = cur_str_or(w, "group", "")
+        let used = std.num.clamp(cur_f64(w, "used_pct") ?? 0.0, 0.0, 100.0)
+        let rem = match cur_f64(w, "remaining_pct") {
+            .Some(r) => std.num.clamp(r, 0.0, 100.0),
+            .None => std.num.clamp(100.0 - used, 0.0, 100.0),
+        }
+        let resets_at = cur_str(w, "resets_at")
+        let resets_in = cur_str(w, "resets_in")
+        let expired = cur_bool(w, "expired")
+        let win_secs = parse_window_seconds(win_id)
+        let res_in_secs: Option<i64> = match cur_i64(w, "resets_in_seconds") {
+            .Some(s) => .Some(std.num.max(0i64, s)),
+            .None => match resets_at {
+                .Some(ra) => {
+                    let rts = parse_rfc3339_secs(ra)
+                    if rts > 0i64 {
+                        if rts <= now_ts { expired = true }
+                        .Some(std.num.max(0i64, rts - now_ts))
+                    } else { .None }
+                },
+                .None => .None,
+            },
+        }
+        if resets_in is .None {
+            if res_in_secs is .Some(s) { resets_in = .Some(fmt_duration_short(s)) }
+        }
+
+        let usable = false
+        let elapsed_pct: Option<f64> = .None
+        let pace_delta_pct: Option<f64> = .None
+        let pace_ratio: Option<f64> = .None
+        let sust: Option<f64> = .None
+        let trend = "unknown"
+        let burn_hr: Option<f64> = .None
+        let proj_secs: Option<i64> = .None
+        let proj_before = false
+
+        if expired {
+            any_expired = true
+            trend = "reset_pending"
+        } else if res_in_secs is .None && used <= 0.01 {
+            usable = true
+            elapsed_pct = .Some(0.0)
+            pace_delta_pct = .Some(0.0)
+            sust = .Some(1.0)
+            trend = "unused"
+        } else if res_in_secs is .None || win_secs is .None {
+            usable = true
+            sust = .Some(rem / 100.0)
+            trend = if rem <= 0.0 { "exhausted" } else if rem <= 5.0 { "critical" } else { "unknown_horizon" }
+        } else {
+            let .Some(d_i) = win_secs else { continue }
+            let .Some(r_i) = res_in_secs else { continue }
+            usable = true
+            let d = d_i.to_f64()
+            let r = std.num.clamp(r_i.to_f64(), 0.0, d)
+            let f_rem_time = r / d
+            let f_elapsed = 1.0 - f_rem_time
+            elapsed_pct = .Some(f_elapsed * 100.0)
+            let delta = used - f_elapsed * 100.0
+            pace_delta_pct = .Some(delta)
+            if f_elapsed >= 0.02 { pace_ratio = .Some((used / 100.0) / f_elapsed) }
+            let sr = if rem <= 0.0 && r > 0.0 {
+                0.0
+            } else if rem <= 0.0 {
+                1.0
+            } else {
+                std.num.min(10.0, (rem / 100.0) / std.num.max(f_rem_time, 0.01))
+            }
+            sust = .Some(sr)
+
+            // Recent burn velocity from local usage history within the same reset cycle.
+            if resets_at is .Some(ra) {
+                if fetched_ts > 0i64 && (harness != "agy" || group == "AGY (Gemini)") {
+                    for hi in 0u64..history.len() {
+                        let hcur = std.json.Cursor.new(std.bytes.of_str(history[hi].raw_line))
+                        let .Some(hsvcs) = cur_field(hcur, "services") else { continue }
+                        let .Some(hs) = cur_field(hsvcs, harness) else { continue }
+                        let sts = cur_i64(hs, "fetched_at") ?? 0i64
+                        let dt = fetched_ts - sts
+                        if sts <= 0i64 || dt < 600i64 || dt > 10800i64 { continue }
+                        let .Some(hwins) = cur_field(hs, "windows") else { continue }
+                        let .Some(hw) = cur_field(hwins, win_id) else { continue }
+                        if cur_str_or(hw, "resets_at", "") != ra { continue }
+                        let prev_u = cur_f64(hw, "used_pct") ?? 0.0
+                        let du = used - prev_u
+                        if du < 0.0 { continue }
+                        let rate_hr = du / (dt.to_f64() / 3600.0)
+                        burn_hr = .Some(rate_hr)
+                        if rate_hr > 0.01 && rem > 0.0 && r > 0.0 {
+                            let proj = (rem / (rate_hr / 3600.0)).to_i64()
+                            proj_secs = .Some(proj)
+                            proj_before = proj.to_f64() < r
+                        }
+                        break
+                    }
+                }
+            }
+
+            trend = if rem <= 0.0 {
+                "exhausted"
+            } else if rem <= 5.0 || sr < 0.35 {
+                "critical"
+            } else if delta > 3.0 {
+                "over_pace"
+            } else if delta < -3.0 {
+                "under_pace"
+            } else {
+                "on_pace"
+            }
+        }
+
+        evals.push(WindowEval {
+            window: win_id,
+            label: win_lbl,
+            group: win_grp,
+            used_pct: used,
+            remaining_pct: rem,
+            window_seconds: win_secs,
+            resets_at,
+            resets_in_seconds: res_in_secs,
+            resets_in,
+            expired,
+            usable,
+            elapsed_pct,
+            pace_delta_pct,
+            pace_ratio,
+            sustainable_rate: sust,
+            trend,
+            recent_burn_pct_per_hour: burn_hr,
+            projected_exhaustion_seconds: proj_secs,
+            projected_exhaustion_before_reset: proj_before,
+        })
+    }
+
+    let binding_idx: Option<u64> = .None
+    let burning_fast = false
+    for i in 0u64..evals.len() {
+        let w = evals[i]
+        if w.projected_exhaustion_before_reset { burning_fast = true }
+        if !w.usable { continue }
+        let .Some(sr) = w.sustainable_rate else { continue }
+        match binding_idx {
+            .None => binding_idx = .Some(i),
+            .Some(bi) => {
+                let bsr = evals[bi].sustainable_rate ?? 10.0
+                let w_delta = w.pace_delta_pct ?? 0.0
+                let b_delta = evals[bi].pace_delta_pct ?? 0.0
+                if sr < bsr - 0.000001 || (sr <= bsr + 0.000001 && w_delta > b_delta) {
+                    binding_idx = .Some(i)
+                }
+            },
+        }
+    }
+
+    if stale {
+        let age_txt = if age_secs >= 0i64 { "${fmt_duration_short(age_secs)} ago" } else { "unknown age" }
+        let err_txt = if last_error.is_empty() { "" } else { ", ${last_error}" }
+        warnings.push("${label} telemetry stale (${age_txt}${err_txt})")
+    }
+    if any_expired { warnings.push("${label} has a window awaiting reset refresh") }
+
+    let telemetry_quality = "missing"
+    let binding_window: Option<str> = .None
+    let sust_rate: Option<f64> = .None
+    let pace_delta: Option<f64> = .None
+    let trend = if any_expired { "reset_pending" } else { "unknown" }
+    let quota_exhausted = false
+    let pressure_alert = false
+    let score = if available { 0.5 } else { -1.0 }
+
+    if binding_idx is .Some(bi) {
+        let b = evals[bi]
+        telemetry_quality = if stale || any_expired { "stale" } else { "fresh" }
+        binding_window = .Some(b.window.clone())
+        sust_rate = b.sustainable_rate
+        pace_delta = b.pace_delta_pct
+        trend = b.trend.clone()
+        quota_exhausted = b.trend == "exhausted"
+        pressure_alert = quota_exhausted || b.trend == "critical" || burning_fast ||
+            (b.remaining_pct <= 15.0 && (b.pace_delta_pct ?? 0.0) > 10.0)
+        let s = b.sustainable_rate ?? 0.5
+        if burning_fast { s *= 0.85 }
+        if stale { s *= 0.85 }
+        score = if available { s } else { -1.0 }
+    } else {
+        warnings.push("${label} has no active non-expired quota window")
+    }
+
+    // Build concise human-readable quota receipt.
+    let parts: Vec<str> = []
+    for i in 0u64..evals.len() {
+        let w = evals[i]
+        if w.expired {
+            parts.push("${w.window} (reset pending)")
+            continue
+        }
+        let rem_i = (w.remaining_pct + 0.5).to_i64()
+        let meta: Vec<str> = []
+        if w.resets_in is .Some(ri) { meta.push("resets ${ri}") }
+        if w.trend == "exhausted" {
+            meta.push("exhausted")
+        } else if w.trend == "critical" {
+            let pp = match w.pace_delta_pct { .Some(d) => " ${fmt_signed_pp(d)}", .None => "" }
+            meta.push("critical${pp}")
+        } else if w.trend == "over_pace" {
+            if w.pace_delta_pct is .Some(d) { meta.push("over pace ${fmt_signed_pp(d)}") }
+        } else if w.trend == "under_pace" {
+            if w.pace_delta_pct is .Some(d) { meta.push("under pace ${fmt_signed_pp(d)}") }
+        } else if w.trend == "on_pace" {
+            meta.push("on pace")
+        } else if w.trend == "unused" {
+            meta.push("unused")
+        }
+        if w.projected_exhaustion_before_reset {
+            if w.projected_exhaustion_seconds is .Some(ps) {
+                meta.push("burning fast: est empty in ${fmt_duration_short(ps)}")
+            }
+        }
+        let seg = if meta.is_empty() {
+            "${rem_i}% left on ${w.window}"
+        } else {
+            "${rem_i}% left on ${w.window} (${std.text.join(meta, ", ")})"
+        }
+        parts.push(seg)
+    }
+    let rec = if parts.is_empty() { "${label}: no active windows" } else { "${label}: ${std.text.join(parts, " | ")}" }
+    if stale && age_secs >= 0i64 { rec.push(" [stale ${fmt_duration_short(age_secs)} ago]") }
+    if pressure_alert { rec.push(" [HIGH BURN: run 'rex-agents usage' to review heavy sessions]") }
+
+    ProviderQuota {
+        harness,
+        label,
+        group,
+        scope: "default",
+        status,
+        telemetry_quality,
+        binding_window,
+        sustainable_rate: sust_rate,
+        pace_delta_pct: pace_delta,
+        trend,
+        routing_score: score,
+        freshness_json: fresh_json,
+        windows: move evals,
+        warnings: move warnings,
+        receipt: rec,
+        available,
+        quota_exhausted,
+        burning_fast,
+        pressure_alert,
+    }
+}
+
+pub struct RouteDecision {
+    pub dispatch: ResolvedDispatch
+    pub available: bool
+    pub reason: str
+    pub selected_quota: ProviderQuota
+    pub agy_quota: ProviderQuota
+    pub codex_quota: ProviderQuota
+    pub agy_alt_quota: Option<ProviderQuota>
+    pub claude_quota: Option<ProviderQuota>
+    pub pressure_alert: bool
+    pub telemetry_warnings: Vec<str>
+}
+
+pub fn selected_json(d: RouteDecision) -> str {
+    let r = d.dispatch
+    let grp: Option<str> = if r.quota_group.is_empty() { .None } else { .Some(r.quota_group.clone()) }
+    "{\"alias\":${jstr(r.alias)},\"harness\":${jstr(r.harness)},\"provider\":${jstr(r.provider_vendor)},\"group\":${jopt_str(grp)},\"profile\":${jopt_str(r.profile)},\"explicit_override\":${jbool(r.explicit_override)},\"requested\":${jopt_str(r.requested)},\"requested_model\":${jopt_str(r.requested_model)},\"model\":${jopt_str(r.model)},\"model_source\":${jstr(r.model_source)},\"effort\":${jopt_str(r.effort)},\"launch_command\":${jstr(r.launch_command)},\"available\":${jbool(d.available)},\"reason\":${jstr(d.reason)}}"
+}
+
+pub fn route_decision_json(d: RouteDecision) -> str {
+    let cand_parts: Vec<str> = [
+        "\"agy\":${provider_quota_json(d.agy_quota)}",
+        "\"codex\":${provider_quota_json(d.codex_quota)}",
+    ]
+    if d.agy_alt_quota is .Some(alt) {
+        cand_parts.push("\"agy_claude_gpt\":${provider_quota_json(alt)}")
+    }
+    if d.claude_quota is .Some(cq) {
+        cand_parts.push("\"claude\":${provider_quota_json(cq)}")
+    }
+    "{\"selected\":${selected_json(d)},\"quota\":${provider_quota_json(d.selected_quota)},\"candidates\":{${std.text.join(cand_parts, ",")}},\"pressure_alert\":${jbool(d.pressure_alert)},\"telemetry_warnings\":${jstr_array(d.telemetry_warnings)}}"
+}
+
+priv fn desc_provider(q: ProviderQuota) -> str {
+    if q.telemetry_quality == "no_limits" { return "${q.harness} no_limits" }
+    if q.telemetry_quality == "missing" { return "${q.harness} telemetry ${q.status}" }
+    let bw = q.binding_window ?? "quota"
+    let sr = fmt_f64_2(q.sustainable_rate ?? 0.0)
+    let pp = match q.pace_delta_pct { .Some(d) => " (${fmt_signed_pp(d)})", .None => "" }
+    let st = if q.telemetry_quality == "stale" { " stale" } else { "" }
+    "${q.harness} ${bw} ${sr}x${pp}${st}"
+}
+
+priv fn soonest_reset(q: ProviderQuota) -> i64 {
+    let best: i64 = 999999999999i64
+    for i in 0u64..q.windows.len() {
+        if q.windows[i].resets_in_seconds is .Some(s) {
+            if s < best { best = s }
+        }
+    }
+    best
+}
+
+pub fn decide_route(
+    cfg: Config,
+    pref: ResolvedDispatch,
+    quota_cmd: [str],
+    state_dir: str,
+    live: bool,
+    all_groups: bool,
+) -> RouteDecision needs { CmdExec, std.sys.Fs, std.sys.Clock } {
+    let now_ts = now_secs()
+    let snap = fetch_quota_snapshot(quota_cmd, live)
+    let history = sync_usage_history(state_dir, snap, now_ts)
+
+    let agy_q = evaluate_provider_quota("agy", "AGY (Gemini)", .None, snap, history, now_ts)
+    let codex_q = evaluate_provider_quota("codex", "", .None, snap, history, now_ts)
+    let agy_alt: Option<ProviderQuota> = if all_groups || (pref.explicit_override && pref.harness == "agy" && pref.quota_group == "AGY (Claude/GPT)") {
+        .Some(evaluate_provider_quota("agy", "AGY (Claude/GPT)", .None, snap, history, now_ts))
+    } else { .None }
+    let claude_q: Option<ProviderQuota> = if pref.explicit_override && pref.harness == "claude" {
+        .Some(evaluate_provider_quota("claude", "", pref.profile, snap, history, now_ts))
+    } else { .None }
+
+    let warnings: Vec<str> = []
+    for i in 0u64..agy_q.warnings.len() {
+        if !warnings.contains(agy_q.warnings[i]) { warnings.push(agy_q.warnings[i].clone()) }
+    }
+    for i in 0u64..codex_q.warnings.len() {
+        if !warnings.contains(codex_q.warnings[i]) { warnings.push(codex_q.warnings[i].clone()) }
+    }
+
+    if pref.explicit_override {
+        let sel_q = if pref.harness == "agy" {
+            if pref.quota_group == "AGY (Claude/GPT)" {
+                match agy_alt {
+                    .Some(alt) => evaluate_provider_quota("agy", "AGY (Claude/GPT)", .None, snap, history, now_ts),
+                    .None => evaluate_provider_quota("agy", "AGY (Gemini)", .None, snap, history, now_ts),
+                }
+            } else {
+                evaluate_provider_quota("agy", "AGY (Gemini)", .None, snap, history, now_ts)
+            }
+        } else if pref.harness == "codex" {
+            evaluate_provider_quota("codex", "", .None, snap, history, now_ts)
+        } else {
+            evaluate_provider_quota("claude", "", pref.profile, snap, history, now_ts)
+        }
+        for i in 0u64..sel_q.warnings.len() {
+            if !warnings.contains(sel_q.warnings[i]) { warnings.push(sel_q.warnings[i].clone()) }
+        }
+        let req_label = pref.requested ?? pref.alias.clone()
+        return RouteDecision {
+            dispatch: ResolvedDispatch {
+                alias: pref.alias.clone(),
+                harness: pref.harness.clone(),
+                provider_vendor: pref.provider_vendor.clone(),
+                command_prefix: pref.command_prefix.clone(),
+                quota_group: pref.quota_group.clone(),
+                profile: pref.profile.clone(),
+                explicit_override: pref.explicit_override,
+                requested: pref.requested.clone(),
+                requested_model: pref.requested_model.clone(),
+                model: pref.model.clone(),
+                model_source: pref.model_source.clone(),
+                effort: pref.effort.clone(),
+                launch_command: pref.launch_command.clone(),
+            },
+            available: sel_q.available,
+            reason: "explicit request '${req_label}' always wins",
+            pressure_alert: sel_q.pressure_alert,
+            selected_quota: sel_q,
+            agy_quota: agy_q,
+            codex_quota: codex_q,
+            agy_alt_quota: agy_alt,
+            claude_quota: claude_q,
+            telemetry_warnings: move warnings,
+        }
+    }
+
+    // Automatic routing strictly between agy and codex (never auto-routes to claude).
+    let choose_agy = true
+    let reason = ""
+    if agy_q.available != codex_q.available {
+        choose_agy = agy_q.available
+        reason = if choose_agy { "agy is available while codex is ${codex_q.status}" } else { "codex is available while agy is ${agy_q.status}" }
+    } else if !agy_q.available && !codex_q.available {
+        choose_agy = true
+        reason = "neither agy nor codex reports available auth/install; defaulting to agy"
+    } else if agy_q.routing_score > codex_q.routing_score + 0.02 || codex_q.routing_score > agy_q.routing_score + 0.02 {
+        choose_agy = agy_q.routing_score > codex_q.routing_score
+        let winner = if choose_agy { "agy" } else { "codex" }
+        reason = "${winner} has better pacing headroom (${desc_provider(agy_q)} vs ${desc_provider(codex_q)})"
+    } else {
+        let da = agy_q.pace_delta_pct ?? 0.0
+        let dc = codex_q.pace_delta_pct ?? 0.0
+        if da < dc - 0.5 || dc < da - 0.5 {
+            choose_agy = da < dc
+            let winner = if choose_agy { "agy" } else { "codex" }
+            reason = "${winner} is further below uniform pace (${fmt_signed_pp(da)} vs ${fmt_signed_pp(dc)})"
+        } else if agy_q.quota_exhausted && codex_q.quota_exhausted {
+            choose_agy = soonest_reset(agy_q) <= soonest_reset(codex_q)
+            let winner = if choose_agy { "agy" } else { "codex" }
+            reason = "both agy and codex are exhausted; picking ${winner} (sooner reset, never refusing)"
+        } else {
+            choose_agy = true
+            reason = "agy and codex have similar headroom (${fmt_f64_2(agy_q.routing_score)}x vs ${fmt_f64_2(codex_q.routing_score)}x); defaulting to agy"
+        }
+    }
+
+    let chosen_harness = if choose_agy { "agy" } else { "codex" }
+    let aspec = default_alias_for_provider(cfg, chosen_harness)
+    let chosen_model = aspec.default_model.clone()
+    let launch_cmd = build_launch_command(aspec.command, chosen_harness, chosen_model, pref.effort)
+    let sel_q = if choose_agy {
+        evaluate_provider_quota("agy", "AGY (Gemini)", .None, snap, history, now_ts)
+    } else {
+        evaluate_provider_quota("codex", "", .None, snap, history, now_ts)
+    }
+    let alert = sel_q.pressure_alert || agy_q.pressure_alert || codex_q.pressure_alert
+
+    RouteDecision {
+        dispatch: ResolvedDispatch {
+            alias: aspec.name,
+            harness: chosen_harness.clone(),
+            provider_vendor: vendor_of(chosen_harness),
+            command_prefix: aspec.command,
+            quota_group: if choose_agy { agy_q.group.clone() } else { "" },
+            profile: aspec.profile,
+            explicit_override: false,
+            requested: .None,
+            requested_model: .None,
+            model: chosen_model,
+            model_source: "auto_default",
+            effort: pref.effort.clone(),
+            launch_command: launch_cmd,
+        },
+        available: sel_q.available,
+        reason,
+        pressure_alert: alert,
+        selected_quota: sel_q,
+        agy_quota: agy_q,
+        codex_quota: codex_q,
+        agy_alt_quota: agy_alt,
+        claude_quota: claude_q,
+        telemetry_warnings: move warnings,
+    }
+}

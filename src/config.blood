@@ -1,0 +1,557 @@
+namespace rex_agents
+
+
+pub struct AliasSpec {
+    pub name: str
+    pub provider: str            // "agy", "claude", "codex"
+    pub command: str             // shell command prefix, e.g. "codex -c check_for_update_on_startup=false"
+    pub default_model: Option<str>
+    pub quota_group: str
+    pub profile: Option<str>
+}
+
+pub struct ModelShortcut {
+    pub name: str
+    pub provider: str
+    pub alias_override: Option<str>
+    pub model: Option<str>          // exact model ID
+    pub model_prefix: Option<str>   // family prefix, e.g. "gemini-pro"
+    pub default_effort: str
+    pub efforts: Vec<str>
+    pub quota_group: str
+}
+
+pub struct Config {
+    pub aliases: Vec<AliasSpec>
+    pub shortcuts: Vec<ModelShortcut>
+    pub route_candidates: Vec<str>
+    pub quota_command: Vec<str>
+    pub claude_config_dirs: Vec<str>
+}
+
+pub struct ResolvedDispatch {
+    pub alias: str
+    pub harness: str
+    pub provider_vendor: str
+    pub command_prefix: str
+    pub quota_group: str
+    pub profile: Option<str>
+    pub explicit_override: bool
+    pub requested: Option<str>
+    pub requested_model: Option<str>
+    pub model: Option<str>
+    pub model_source: str
+    pub effort: Option<str>
+    pub launch_command: str
+}
+
+pub enum DispatchResult {
+    Ok { value: ResolvedDispatch }
+    Err { message: str }
+}
+
+pub fn vendor_of(harness: str) -> str {
+    if harness == "agy" { return "google" }
+    if harness == "claude" { return "anthropic" }
+    if harness == "codex" { return "openai" }
+    "unknown"
+}
+
+pub fn is_known_harness(name: str) -> bool {
+    name == "agy" || name == "claude" || name == "codex"
+}
+
+pub fn default_config() -> Config {
+    let aliases: Vec<AliasSpec> = [
+        AliasSpec {
+            name: "agy",
+            provider: "agy",
+            command: "agy",
+            default_model: .None,
+            quota_group: "AGY (Gemini)",
+            profile: .None,
+        },
+        AliasSpec {
+            name: "codex",
+            provider: "codex",
+            command: "codex -c check_for_update_on_startup=false",
+            default_model: .None,
+            quota_group: "",
+            profile: .None,
+        },
+        AliasSpec {
+            name: "claude",
+            provider: "claude",
+            command: "claude",
+            default_model: .None,
+            quota_group: "",
+            profile: .Some("default"),
+        },
+    ]
+    Config {
+        aliases: move aliases,
+        shortcuts: [],
+        route_candidates: ["agy", "codex"],
+        quota_command: [],
+        claude_config_dirs: [],
+    }
+}
+
+priv fn read_str_vec(c: std.json.Cursor) -> Vec<str> {
+    let out: Vec<str> = []
+    let it = c
+    loop {
+        let next = try { it.next_elem()? } catch { std.json.Bad { .. } => break }
+        let .Some(el) = next else { break }
+        let s = try { el.as_str()? } catch { std.json.Bad { .. } => continue }
+        if !s.is_empty() { out.push(s) }
+    }
+    out
+}
+
+pub fn load_config(path: Option<str>, home: str) -> Config needs { std.sys.Fs } {
+    let cfg = default_config()
+    let target = match path {
+        .Some(p) => p,
+        .None => "${home}/.config/rex-agents/config.json",
+    }
+    let raw = try {
+        std.sys.Fs.read_text(target)?
+    } catch {
+        std.sys.IoError { .. } => return cfg,
+        std.Malformed { .. } => return cfg,
+    }
+    parse_config_json(raw, mut cfg)
+    cfg
+}
+
+pub fn parse_config_json(raw: str, mut cfg: Config) {
+    let root = std.json.Cursor.new(std.bytes.of_str(raw))
+    if cur_field(root, "aliases") is .Some(ac) {
+        let it = ac
+        loop {
+            let next = try { it.next_field()? } catch { std.json.Bad { .. } => break }
+            let .Some(f) = next else { break }
+            let name = field_key(f)
+            let prov = cur_str_or(f.value, "provider", "")
+            if !is_known_harness(prov) { continue }
+            let cmd = cur_str_or(f.value, "command", name.clone())
+            let spec = AliasSpec {
+                name: name.clone(),
+                provider: prov,
+                command: cmd,
+                default_model: cur_str(f.value, "default_model"),
+                quota_group: cur_str_or(f.value, "quota_group", ""),
+                profile: cur_str(f.value, "profile"),
+            }
+            let replaced = for i in 0u64..cfg.aliases.len() {
+                if cfg.aliases[i].name == name {
+                    cfg.aliases[i] = spec
+                    break true
+                }
+            } else { false }
+            if !replaced {
+                let spec2 = AliasSpec {
+                    name: name.clone(),
+                    provider: cur_str_or(f.value, "provider", ""),
+                    command: cur_str_or(f.value, "command", name),
+                    default_model: cur_str(f.value, "default_model"),
+                    quota_group: cur_str_or(f.value, "quota_group", ""),
+                    profile: cur_str(f.value, "profile"),
+                }
+                cfg.aliases.push(move spec2)
+            }
+        }
+    }
+    if cur_field(root, "model_shortcuts") is .Some(mc) {
+        let it = mc
+        loop {
+            let next = try { it.next_field()? } catch { std.json.Bad { .. } => break }
+            let .Some(f) = next else { break }
+            let prov = cur_str_or(f.value, "provider", "")
+            if !is_known_harness(prov) { continue }
+            let efforts: Vec<str> = match cur_field(f.value, "efforts") {
+                .Some(ec) => read_str_vec(ec),
+                .None => [],
+            }
+            cfg.shortcuts.push(ModelShortcut {
+                name: ascii_lower(field_key(f)),
+                provider: prov,
+                alias_override: cur_str(f.value, "alias"),
+                model: cur_str(f.value, "model"),
+                model_prefix: cur_str(f.value, "model_prefix"),
+                default_effort: cur_str_or(f.value, "default_effort", "high"),
+                efforts: move efforts,
+                quota_group: cur_str_or(f.value, "quota_group", ""),
+            })
+        }
+    }
+    if cur_field(root, "route_candidates") is .Some(rc) {
+        let parsed = read_str_vec(rc)
+        if !parsed.is_empty() { cfg.route_candidates = move parsed }
+    }
+    if cur_field(root, "quota_command") is .Some(qc) {
+        cfg.quota_command = read_str_vec(qc)
+    }
+    if cur_field(root, "claude_config_dirs") is .Some(cc) {
+        cfg.claude_config_dirs = read_str_vec(cc)
+    }
+}
+
+pub fn find_alias(cfg: Config, name: str) -> Option<AliasSpec> {
+    let key = ascii_lower(name.trim())
+    for i in 0u64..cfg.aliases.len() {
+        if ascii_lower(cfg.aliases[i].name) == key {
+            let a = cfg.aliases[i]
+            return .Some(AliasSpec {
+                name: a.name.clone(),
+                provider: a.provider.clone(),
+                command: a.command.clone(),
+                default_model: a.default_model.clone(),
+                quota_group: a.quota_group.clone(),
+                profile: a.profile.clone(),
+            })
+        }
+    }
+    .None
+}
+
+pub fn default_alias_for_provider(cfg: Config, provider: str) -> AliasSpec {
+    // Prefer a configured custom alias targeting this provider, else the built-in entry.
+    for i in 0u64..cfg.aliases.len() {
+        let a = cfg.aliases[i]
+        if a.provider == provider && a.name != provider {
+            return AliasSpec {
+                name: a.name.clone(),
+                provider: a.provider.clone(),
+                command: a.command.clone(),
+                default_model: a.default_model.clone(),
+                quota_group: a.quota_group.clone(),
+                profile: a.profile.clone(),
+            }
+        }
+    }
+    for i in 0u64..cfg.aliases.len() {
+        let a = cfg.aliases[i]
+        if a.provider == provider {
+            return AliasSpec {
+                name: a.name.clone(),
+                provider: a.provider.clone(),
+                command: a.command.clone(),
+                default_model: a.default_model.clone(),
+                quota_group: a.quota_group.clone(),
+                profile: a.profile.clone(),
+            }
+        }
+    }
+    AliasSpec {
+        name: provider.clone(),
+        provider: provider.clone(),
+        command: if provider == "codex" { "codex -c check_for_update_on_startup=false" } else { provider.clone() },
+        default_model: .None,
+        quota_group: if provider == "agy" { "AGY (Gemini)" } else { "" },
+        profile: .None,
+    }
+}
+
+pub fn safe_model_id(s: str) -> bool {
+    if s.is_empty() || s.len() > 80u64 || s.byte(0u64) == '-' { return false }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') ||
+                 b == '-' || b == '_' || b == '.' || b == ':'
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn slug_embedded_effort(slug: str) -> Option<str> {
+    let lower = ascii_lower(slug)
+    if lower.ends_with("-xhigh") { return .Some("xhigh") }
+    if lower.ends_with("-high") { return .Some("high") }
+    if lower.ends_with("-medium") { return .Some("medium") }
+    if lower.ends_with("-low") { return .Some("low") }
+    .None
+}
+
+pub fn validate_effort(harness: str, effort_opt: Option<str>, model_opt: Option<str>) -> Result<Option<str>, str> {
+    let .Some(raw) = effort_opt else { return .Ok(.None) }
+    let level = ascii_lower(raw.trim())
+    if harness == "codex" {
+        if level != "low" && level != "medium" && level != "high" && level != "xhigh" {
+            return .Err("codex --effort must be one of: low, medium, high, xhigh")
+        }
+        return .Ok(.Some(level))
+    }
+    if harness == "claude" {
+        if level != "low" && level != "medium" && level != "high" && level != "xhigh" && level != "max" {
+            return .Err("claude --effort must be one of: low, medium, high, xhigh, max")
+        }
+        return .Ok(.Some(level))
+    }
+    if harness == "agy" {
+        if level != "none" && level != "low" && level != "medium" && level != "high" && level != "xhigh" && level != "max" {
+            return .Err("agy --effort must be one of: none, low, medium, high, xhigh, max")
+        }
+        if model_opt is .Some(m) {
+            if slug_embedded_effort(m) is .Some(emb) {
+                if emb != level {
+                    return .Err("model '${m}' encodes effort '${emb}', which conflicts with --effort ${level}")
+                }
+            }
+        }
+        return .Ok(.Some(level))
+    }
+    if level != "low" && level != "medium" && level != "high" && level != "xhigh" {
+        return .Err("auto routing --effort must be valid for all candidate harnesses: low, medium, high, xhigh")
+    }
+    .Ok(.Some(level))
+}
+
+pub fn build_launch_command(command_prefix: str, harness: str, model: Option<str>, effort: Option<str>) -> str {
+    let parts: Vec<str> = [command_prefix.clone()]
+    if harness == "codex" {
+        if model is .Some(m) {
+            parts.push("-m")
+            parts.push(m.clone())
+        }
+        if effort is .Some(e) {
+            parts.push("-c")
+            parts.push("model_reasoning_effort=${e}")
+        }
+    } else {
+        if model is .Some(m) {
+            parts.push("--model")
+            parts.push(m.clone())
+        }
+        if effort is .Some(e) {
+            parts.push("--effort")
+            parts.push(e.clone())
+        }
+    }
+    std.text.join(parts, " ")
+}
+
+priv fn find_shortcut(cfg: Config, key: str) -> Option<ModelShortcut> {
+    for i in 0u64..cfg.shortcuts.len() {
+        if cfg.shortcuts[i].name == key {
+            let s = cfg.shortcuts[i]
+            return .Some(ModelShortcut {
+                name: s.name.clone(),
+                provider: s.provider.clone(),
+                alias_override: s.alias_override.clone(),
+                model: s.model.clone(),
+                model_prefix: s.model_prefix.clone(),
+                default_effort: s.default_effort.clone(),
+                efforts: s.efforts.clone(),
+                quota_group: s.quota_group.clone(),
+            })
+        }
+    }
+    .None
+}
+
+/// Resolve an explicit `--alias`, `--prefer`, `--model`, and `--effort` against configured profiles.
+/// Never silently substitutes a different model; invalid/conflicting inputs return `DispatchResult.Err`.
+pub fn resolve_dispatch(
+    cfg: Config,
+    alias_opt: Option<str>,
+    prefer_opt: Option<str>,
+    model_opt: Option<str>,
+    effort_opt: Option<str>,
+) -> DispatchResult {
+    let raw_alias: Option<str> = match alias_opt {
+        .Some(a) if ascii_lower(a.trim()) != "auto" => .Some(a.trim()),
+        _ => .None,
+    }
+    let raw_prefer: Option<str> = match prefer_opt {
+        .Some(p) if ascii_lower(p.trim()) != "auto" => .Some(p.trim()),
+        _ => .None,
+    }
+    let raw_model: Option<str> = match model_opt {
+        .Some(m) if !m.trim().is_empty() => .Some(m.trim()),
+        _ => .None,
+    }
+
+    if raw_alias is .None && raw_prefer is .None && raw_model is .None {
+        let eff = match validate_effort("", effort_opt, .None) {
+            .Ok(e) => e,
+            .Err(msg) => return .Err { message: msg },
+        }
+        return .Ok {
+            value: ResolvedDispatch {
+                alias: "",
+                harness: "",
+                provider_vendor: "",
+                command_prefix: "",
+                quota_group: "",
+                profile: .None,
+                explicit_override: false,
+                requested: .None,
+                requested_model: .None,
+                model: .None,
+                model_source: "auto_default",
+                effort: eff,
+                launch_command: "",
+            },
+        }
+    }
+
+    // Resolve alias spec if --alias was passed.
+    let alias_spec: Option<AliasSpec> = match raw_alias {
+        .Some(a) => match find_alias(cfg, a) {
+            .Some(spec) => .Some(spec),
+            .None => return .Err { message: "unknown --alias '${a}' (configure aliases in ~/.config/rex-agents/config.json or use agy, claude, codex)" },
+        },
+        .None => .None,
+    }
+
+    // Helper to resolve a model/provider token (--prefer or --model).
+    let chosen_harness = ""
+    let chosen_alias: Option<AliasSpec> = alias_spec
+    let chosen_model: Option<str> = .None
+    let chosen_req_model: Option<str> = .None
+    let chosen_group = ""
+    let model_source = "harness_default"
+    let requested_str: Option<str> = opt_or(raw_prefer, opt_or(raw_model, raw_alias))
+
+    let tokens: Vec<str> = []
+    if raw_prefer is .Some(p) { tokens.push(p) }
+    if raw_model is .Some(m) { tokens.push(m) }
+
+    for ti in 0u64..tokens.len() {
+        let tok = tokens[ti]
+        let key = ascii_lower(tok)
+        let tok_harness = ""
+        let tok_model: Option<str> = .None
+        let tok_group = ""
+        let tok_source = "explicit_model"
+        let tok_alias: Option<AliasSpec> = .None
+
+        if find_shortcut(cfg, key) is .Some(sc) {
+            tok_harness = sc.provider.clone()
+            tok_group = sc.quota_group.clone()
+            if sc.alias_override is .Some(ao) {
+                tok_alias = find_alias(cfg, ao)
+            }
+            if sc.model is .Some(em) {
+                tok_model = .Some(em)
+                tok_source = "explicit_shortcut"
+            } else if sc.model_prefix is .Some(pref) {
+                let eff_level = match effort_opt {
+                    .Some(e) => ascii_lower(e.trim()),
+                    .None => sc.default_effort.clone(),
+                }
+                if !sc.efforts.is_empty() && !sc.efforts.contains(eff_level) {
+                    return .Err {
+                        message: "model shortcut '${tok}' does not support effort '${eff_level}' (valid: ${std.text.join(sc.efforts, ", ")})",
+                    }
+                }
+                tok_model = .Some("${pref}-${eff_level}")
+                tok_source = "explicit_family"
+            }
+        } else if find_alias(cfg, key) is .Some(aspec) {
+            tok_harness = aspec.provider.clone()
+            tok_group = aspec.quota_group.clone()
+            tok_model = aspec.default_model.clone()
+            tok_source = if tok_model is .Some(_) { "alias_default" } else { "harness_default" }
+            tok_alias = .Some(aspec)
+        } else if key == "antigravity" || key == "gemini" || key == "google" {
+            let aspec = default_alias_for_provider(cfg, "agy")
+            tok_harness = "agy"
+            tok_group = if aspec.quota_group.is_empty() { "AGY (Gemini)" } else { aspec.quota_group.clone() }
+            tok_model = aspec.default_model.clone()
+            tok_source = if tok_model is .Some(_) { "alias_default" } else { "harness_default" }
+            tok_alias = .Some(aspec)
+        } else if key == "openai" {
+            let aspec = default_alias_for_provider(cfg, "codex")
+            tok_harness = "codex"
+            tok_model = aspec.default_model.clone()
+            tok_source = if tok_model is .Some(_) { "alias_default" } else { "harness_default" }
+            tok_alias = .Some(aspec)
+        } else if key == "anthropic" || key == "claude-code" || key == "cc" {
+            let aspec = default_alias_for_provider(cfg, "claude")
+            tok_harness = "claude"
+            tok_model = aspec.default_model.clone()
+            tok_source = if tok_model is .Some(_) { "alias_default" } else { "harness_default" }
+            tok_alias = .Some(aspec)
+        } else if key.starts_with("gemini-") && safe_model_id(key) {
+            tok_harness = "agy"
+            tok_group = "AGY (Gemini)"
+            tok_model = .Some(key)
+        } else if (key.starts_with("gpt-") || key.starts_with("o3") || key.starts_with("o4") || key.starts_with("codex-")) && safe_model_id(key) {
+            tok_harness = "codex"
+            tok_model = .Some(key)
+        } else if (key == "opus" || key == "sonnet" || key == "haiku" || key.starts_with("claude-")) && safe_model_id(key) {
+            tok_harness = "claude"
+            tok_source = if key.starts_with("claude-") { "explicit_model" } else { "explicit_family" }
+            tok_model = .Some(key)
+        } else {
+            return .Err {
+                message: "unknown model or provider '${tok}' (use agy, codex, claude, an exact model ID like gpt-*/claude-*/gemini-*, or define a shortcut in config.json)",
+            }
+        }
+
+        if !chosen_harness.is_empty() && chosen_harness != tok_harness {
+            return .Err { message: "conflicting providers between options (${chosen_harness} vs ${tok_harness})" }
+        }
+        chosen_harness = tok_harness
+        if chosen_alias is .None {
+            chosen_alias = tok_alias
+        } else if chosen_alias is .Some(ca) {
+            if ca.provider != chosen_harness {
+                return .Err { message: "--alias ${ca.name} (${ca.provider}) conflicts with '${tok}' (${chosen_harness})" }
+            }
+        }
+        if tok_model is .Some(tm) {
+            if chosen_req_model is .Some(_) && chosen_model is .Some(cm) && ascii_lower(cm) != ascii_lower(tm) {
+                return .Err { message: "conflicting models requested (${cm} vs ${tm})" }
+            }
+            chosen_model = .Some(tm)
+            if tok_source != "alias_default" {
+                chosen_req_model = .Some(tok.clone())
+            }
+            model_source = tok_source
+        }
+        if !tok_group.is_empty() { chosen_group = tok_group }
+    }
+
+    let final_alias = match chosen_alias {
+        .Some(a) => a,
+        .None => default_alias_for_provider(cfg, chosen_harness),
+    }
+    if chosen_harness.is_empty() {
+        chosen_harness = final_alias.provider.clone()
+    }
+    if chosen_model is .None && final_alias.default_model is .Some(dm) {
+        chosen_model = .Some(dm)
+        model_source = "alias_default"
+    }
+    if chosen_group.is_empty() {
+        chosen_group = final_alias.quota_group.clone()
+    }
+
+    let validated_effort = match validate_effort(chosen_harness, effort_opt, chosen_model) {
+        .Ok(e) => e,
+        .Err(msg) => return .Err { message: msg },
+    }
+    let launch_cmd = build_launch_command(final_alias.command, chosen_harness, chosen_model, validated_effort)
+
+    .Ok {
+        value: ResolvedDispatch {
+            alias: final_alias.name,
+            harness: chosen_harness.clone(),
+            provider_vendor: vendor_of(chosen_harness),
+            command_prefix: final_alias.command,
+            quota_group: chosen_group,
+            profile: final_alias.profile,
+            explicit_override: true,
+            requested: requested_str,
+            requested_model: chosen_req_model,
+            model: chosen_model,
+            model_source,
+            effort: validated_effort,
+            launch_command: launch_cmd,
+        },
+    }
+}

@@ -1,0 +1,32 @@
+{
+  "aliases": {
+    "claude": {
+      "provider": "claude",
+      "command": "claude"
+    },
+    "codex": {
+      "provider": "codex",
+      "command": "codex -c check_for_update_on_startup=false"
+    },
+    "agy": {
+      "provider": "agy",
+      "command": "agy"
+    }
+  },
+  "model_shortcuts": {
+    "example-fast": {
+      "provider": "codex",
+      "model": "gpt-5-mini"
+    },
+    "example-pro": {
+      "provider": "agy",
+      "model_prefix": "gemini-pro",
+      "default_effort": "high",
+      "efforts": ["low", "medium", "high"],
+      "quota_group": "AGY (Gemini)"
+    }
+  },
+  "route_candidates": ["agy", "codex"],
+  "quota_command": [],
+  "claude_config_dirs": []
+}
